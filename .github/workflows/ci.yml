@@ -28,7 +28,7 @@ jobs:
       # npx installs the newest Renovate whose `engines` accept the Node it runs under. Under
       # Node 22 that was 42.99.0 on 2026-10-10, two majors behind the hosted app, and the
       # validator below ran on it. Renovate 44.257.9 accepts `^24.11.0 || ^26.13.0`.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -100,7 +100,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
