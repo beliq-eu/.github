@@ -311,17 +311,25 @@ class Exceptions(Base):
 
     def test_a_higher_suppression_count_is_refused_and_a_lower_one_passes(self):
         self.assert_refused({'eslint-suppressions.json': json.dumps({'src/a.ts': {'complexity': {'count': 2}}})},
-                            'src/a.ts complexity count 1 -> 2')
+                            'complexity count 1 -> 2 (src/a.ts)')
+        self.assert_refused({'eslint-suppressions.json': json.dumps(
+            {'src/a.ts': {'complexity': {'count': 1}}, 'src/c.ts': {'max-depth': {'count': 1}}})},
+            'max-depth count 0 -> 1 (src/c.ts)')
         code, _, err = self.run_exceptions({'eslint-suppressions.json': '{}'})
         self.assertEqual(code, 0, err)
 
-    def test_a_new_or_raised_file_size_baseline_is_refused_and_a_lower_one_passes(self):
-        self.assert_refused({'file-size-baseline.json': json.dumps({'src/big.ts': 1200, 'src/new.ts': 1100})},
-                            'src/new.ts 0 -> 1100 lines')
-        self.assert_refused({'file-size-baseline.json': json.dumps({'src/big.ts': 1300})},
-                            'src/big.ts 1200 -> 1300 lines')
-        code, _, err = self.run_exceptions({'file-size-baseline.json': json.dumps({'src/big.ts': 1100})})
+    def test_a_suppression_moved_to_a_renamed_file_passes(self):
+        code, _, err = self.run_exceptions(
+            {'eslint-suppressions.json': json.dumps({'src/renamed.ts': {'complexity': {'count': 1}}})})
         self.assertEqual(code, 0, err)
+
+    def test_a_new_file_size_record_is_refused_and_a_raised_or_moved_one_passes(self):
+        self.assert_refused({'file-size-baseline.json': json.dumps({'src/big.ts': 1200, 'src/new.ts': 1100})},
+                            '1 -> 2 files (src/new.ts)')
+        for records in ({'src/big.ts': 1300}, {'src/big.ts': 1100}, {'src/moved.ts': 1200}):
+            with self.subTest(records):
+                code, _, err = self.run_exceptions({'file-size-baseline.json': json.dumps(records)})
+                self.assertEqual(code, 0, err)
 
     def test_a_new_per_file_ignore_of_a_cap_code_is_refused(self):
         text = PYPROJECT + '\n[tool.ruff.lint.per-file-ignores]\n"scripts/**" = ["PLR0915"]\n'

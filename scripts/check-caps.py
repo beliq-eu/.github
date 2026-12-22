@@ -32,11 +32,13 @@ cap, unless the pull request body has a `Cap-Exception: <reason>` line. A new ex
 - a noqa comment, ruff's or flake8's file-wide one included, that names a cap code or names
   no code at all;
 - a new entry in ruff's `per-file-ignores` that covers a cap code;
-- a new or higher count for a cap rule in eslint-suppressions.json;
-- a new or higher line count in file-size-baseline.json.
+- a higher total count for a cap rule in eslint-suppressions.json;
+- more files in file-size-baseline.json. A recorded file whose record rises is not an
+  exception: the record shows the growth in the diff, where the pull request says why.
 
-Comments are counted over the whole diff, so a line that is edited or moved keeps its comment
-without a Cap-Exception line. A Cap-Exception line inside an HTML comment or a fenced code
+Comments, suppression counts and records are each counted over the whole pull request, so a
+line that is edited or moved, or an entry moved to a renamed file, needs no Cap-Exception line.
+A pull request that removes one and adds another passes too. A Cap-Exception line inside an HTML comment or a fenced code
 block does not count, so a pull request template can show it.
 
 Usage: check-caps.py values <repo>...
@@ -465,18 +467,21 @@ def json_at(ref, path):
 
 
 def count_exceptions(base, head):
+    """New suppressions and file-length records. A total per rule, and a number of records, so
+    that an entry moved to a renamed file passes."""
     found = []
     old, new = json_at(base, ESLINT_SUPPRESSIONS), json_at(head, ESLINT_SUPPRESSIONS)
-    for file, rules in new.items():
-        for rule, entry in rules.items():
-            before = old.get(file, {}).get(rule, {}).get('count', 0)
-            if rule in ESLINT_RULES and entry.get('count', 0) > before:
-                found.append(f'{ESLINT_SUPPRESSIONS}: {file} {rule} count {before} -> {entry.get("count")}')
+    for rule in ESLINT_RULES:
+        before, after = (sum(rules.get(rule, {}).get('count', 0) for rules in data.values())
+                         for data in (old, new))
+        if after > before:
+            files = sorted(f for f, rules in new.items()
+                           if rules.get(rule, {}).get('count', 0) > old.get(f, {}).get(rule, {}).get('count', 0))
+            found.append(f'{ESLINT_SUPPRESSIONS}: {rule} count {before} -> {after} ({", ".join(files)})')
     old, new = json_at(base, FILE_SIZE_BASELINE), json_at(head, FILE_SIZE_BASELINE)
-    for file, lines in new.items():
-        before = old.get(file, 0)
-        if lines > before:
-            found.append(f'{FILE_SIZE_BASELINE}: {file} {before} -> {lines} lines')
+    if len(new) > len(old):
+        added = sorted(set(new) - set(old))
+        found.append(f'{FILE_SIZE_BASELINE}: {len(old)} -> {len(new)} files ({", ".join(added)})')
     return found
 
 
