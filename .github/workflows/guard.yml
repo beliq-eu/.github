@@ -52,8 +52,10 @@ jobs:
     runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
+      # The test merge commit and its first parent, the base the cap exceptions are read against.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       # Into a directory git does not track, so the checks do not read themselves as part of
@@ -80,6 +82,18 @@ jobs:
       - name: No path to a Claude Code plan or session transcript
         if: ${{ !cancelled() }}
         run: node .guard/scripts/check-session-paths.mjs .
+
+      - name: The size and complexity caps carry the values in cap-values.json
+        if: ${{ !cancelled() }}
+        run: python3 .guard/scripts/check-caps.py values .
+
+      # Only a pull request has a body to name an exception in. The body comes from the event,
+      # so a re-run reads it as it was when the run started.
+      - name: No new exception to a cap without a Cap-Exception line
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .guard/scripts/check-caps.py exceptions HEAD^1 HEAD
 
   workflows:
     runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}

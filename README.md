@@ -458,8 +458,8 @@ appear in a public repository; the other checks run either way. A repository tur
 
 Six jobs:
 
-- `content`: the public scrub, the hidden-character check and the session-path check, all
-  below.
+- `content`: the public scrub, the hidden-character check, the session-path check and the
+  cap check, all below.
 - `workflows`: zizmor at `high` and actionlint over the repo's `.github`. zizmor gets the
   job's token, so its online audits run too, among them the check that a pinned commit
   belongs to the action's own repository. The `medium` findings are `artipacked`, a checkout
@@ -540,6 +540,54 @@ comments. An entry whose file no longer names such a path fails too, so the list
 shrinks. Skips and output follow the scrub. Locally:
 `node scripts/check-session-paths.mjs ../<repo> ...` and
 `node --test scripts/check-session-paths.test.mjs`.
+
+### Size and complexity caps
+
+The repos that cap function size and complexity all use the same values, and
+`cap-values.json` is their one source. `scripts/check-caps.py values .` reads the repo's root
+config files as text and never runs them, so it needs none of the repo's packages:
+
+- An ESLint config (`eslint.config.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts`) that names
+  any of `complexity`, `max-lines-per-function`, `max-depth`, `max-params` or `max-lines` must
+  set all of them at `error` with the value in `cap-values.json`, and every other mention of
+  them must carry the same value. The one exception is `max-lines-per-function` set to `off`,
+  which is how a config spares its test files. `max-lines` is not required in a repo with a
+  `file-size-baseline.json`, which measures file length with its own script.
+- A ruff config (`pyproject.toml`'s `[tool.ruff]`, `ruff.toml` or `.ruff.toml`) that selects
+  `C901`, `PLR0913` or `PLR0915`, or sets one of their limits, must select all three, set
+  `max-complexity`, `max-args` and `max-statements` to the values in `cap-values.json`, and
+  ignore none of the three, in `ignore` or in `per-file-ignores`.
+- A `scripts/check-file-size.mjs` must hold `export const CAP` at `fileSizeCap`.
+- ESLint and ruff each read only one config file. Where a repo's root holds two for the same
+  tool and one sets caps, the other must too.
+
+A repo whose configs name no cap passes, because no list here says which repos must have
+them. So deleting every cap from a config passes the check; the pull request's diff shows it.
+
+On a pull request, `scripts/check-caps.py exceptions <base> <head>` reads what the pull
+request adds. A new exception to a cap needs a `Cap-Exception: <reason>` line in the body:
+
+- an `eslint-disable` comment or an inline `/* eslint ... */` config that names a cap rule,
+  or an `eslint-disable` that names no rule, which turns every rule off;
+- a `# noqa` comment, or ruff's or flake8's file-wide one, that names a cap code or names no
+  code;
+- one more block in a root ESLint config that turns `max-lines-per-function` off;
+- a higher count for a file and cap rule in `eslint-suppressions.json`;
+- a file new to `file-size-baseline.json`. A recorded file whose record rises needs no line:
+  the record shows the growth in the diff, and the pull request says why.
+
+A renamed file keeps the comments and entries of its old path. Within one file, an added
+comment is matched by a removed one of the same kind, and on a line that starts a function or
+class, by one on the same function or class, so an edited line keeps its comment. An ESLint
+comment above a function names no function, so one removed and another added in the same file
+match. A comment that moves from one line to a whole file counts as new. ruff's
+`per-file-ignores` takes no cap code, with or without the line: the values check refuses it.
+
+The body is read as with the new-dependency check, and a `Cap-Exception:`
+line inside an HTML comment or a fenced code block does not count. Locally:
+`python3 scripts/check-caps.py values ../<repo> ...`,
+`PR_BODY="..." python3 scripts/check-caps.py exceptions <base> <head>` in a repo, and
+`python3 scripts/check-caps.test.py` here.
 
 ### New dependencies
 

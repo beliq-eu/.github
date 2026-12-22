@@ -81,6 +81,11 @@
       "matchDepTypes": ["action", "workflow"],
       "matchDepNames": ["!beliq-eu/.github"],
       "minimumReleaseAge": "3 days"
+    },
+    {
+      "description": "eslint-plugin-security takes a branch of its own. The repos that load it put its rules at `error`, so a release that adds or widens a rule can fail lint, and in the shared patch or minor group it would hold every other update back with it. `automerge.json` matches by update type, not by group, so its patches still merge by themselves once CI passes. It has to sit below the patch, minor and major group rules to win.",
+      "matchPackageNames": ["eslint-plugin-security"],
+      "groupName": "eslint-plugin-security"
     }
   ],
   "customManagers": [

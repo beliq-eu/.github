@@ -1,0 +1,15 @@
+{
+  "eslint": {
+    "complexity": 25,
+    "max-lines-per-function": { "max": 150, "skipBlankLines": true, "skipComments": true },
+    "max-depth": 4,
+    "max-params": 6,
+    "max-lines": 1000
+  },
+  "ruff": {
+    "codes": ["C901", "PLR0913", "PLR0915"],
+    "mccabe": { "max-complexity": 25 },
+    "pylint": { "max-args": 6, "max-statements": 50 }
+  },
+  "fileSizeCap": 1000
+}
