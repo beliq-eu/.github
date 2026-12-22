@@ -121,6 +121,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/check-untested-source.test.py
 
+      - name: Test the cap check
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-caps.test.py
+
       # Includes one case against the real npm, as the new-dependency test does.
       - name: Test the lockfile age check and its re-run
         if: ${{ !cancelled() }}
@@ -158,6 +162,10 @@ jobs:
       - name: No path to a Claude Code plan or session transcript in any of them
         if: ${{ !cancelled() }}
         run: node scripts/check-session-paths.mjs . own/*
+
+      - name: The size and complexity caps carry their values in all of them
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check-caps.py values . own/*
 
   # Proves the workflow other repos call, on this repo, before any of them pins it.
   guard:

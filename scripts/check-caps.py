@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Checks the size and complexity caps against cap-values.json, the one source of their values.
+
+Two modes.
+
+`values <repo>...` reads each repo's root config files as text and never runs them, because
+they import packages the guard does not install:
+
+- In an ESLint config (eslint.config.js, .mjs, .cjs, .ts, .mts or .cts), every occurrence of a
+  cap rule must be at `error` with the value in cap-values.json. The one exception is
+  `max-lines-per-function` turned off, which is how a config spares its test files. A config
+  that names one cap rule must set all of them. `max-lines` is required only in a repo with no
+  file-size-baseline.json, because a repo with one checks file length with its own script.
+- In ruff's settings (pyproject.toml's `tool.ruff`, ruff.toml or .ruff.toml), a config that
+  selects one cap code or sets one cap limit must select all three codes, set the three limits
+  to the values in cap-values.json, and ignore none of the codes, in `ignore` or in
+  `per-file-ignores`.
+- In scripts/check-file-size.mjs, where a repo has one, `CAP` must equal `fileSizeCap`.
+
+ESLint and ruff each read only one config file, so where a repo's root holds more than one
+config for the same tool and one of them sets caps, every one of them must.
+
+A repo with no cap in any of these files passes: the list of repos that must carry caps would
+name private repos, so it is not kept here. Deleting every cap from a config therefore passes,
+and shows in the pull request's diff.
+
+`exceptions <base> <head>` reads what a pull request adds and fails on a new exception to a
+cap, unless the pull request body has a `Cap-Exception: <reason>` line. A new exception is:
+
+- an `eslint-disable` comment or an inline `/* eslint ... */` config that names a cap rule,
+  or an `eslint-disable` that names no rule and so turns every rule off;
+- a noqa comment, ruff's or flake8's file-wide one included, that names a cap code or names
+  no code at all;
+- a new entry in ruff's `per-file-ignores` that covers a cap code;
+- a new or higher count for a cap rule in eslint-suppressions.json;
+- a new or higher line count in file-size-baseline.json.
+
+Comments are counted over the whole diff, so a line that is edited or moved keeps its comment
+without a Cap-Exception line. A Cap-Exception line inside an HTML comment or a fenced code
+block does not count, so a pull request template can show it.
+
+Usage: check-caps.py values <repo>...
+       check-caps.py exceptions <base> <head>
+The pull request body comes from the PR_BODY environment variable.
+Exit codes: 0 clean, 1 findings, 2 the check itself could not run.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from collections import Counter
+from pathlib import Path
+
+VALUES = json.loads((Path(__file__).resolve().parent.parent / 'cap-values.json').read_text())
+ESLINT_RULES = VALUES['eslint']
+RUFF_CODES = VALUES['ruff']['codes']
+RUFF_LIMITS = {table: VALUES['ruff'][table] for table in ('mccabe', 'pylint')}
+
+# ESLint's own search order. Any of these in a repo's root is a config ESLint may read.
+ESLINT_CONFIGS = ('eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs',
+                  'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts')
+RUFF_CONFIGS = ('.ruff.toml', 'ruff.toml', 'pyproject.toml')
+OFF_ALLOWED = 'max-lines-per-function'
+OFF_VALUES = ('off', 0, ['off'], [0])
+ERROR_LEVELS = ('error', 2)
+# A repo with this file measures file length with its own script, not with ESLint.
+FILE_SIZE_BASELINE = 'file-size-baseline.json'
+FILE_SIZE_SCRIPT = 'scripts/check-file-size.mjs'
+ESLINT_SUPPRESSIONS = 'eslint-suppressions.json'
+
+RULE_NAMES = '|'.join(re.escape(r) for r in sorted(ESLINT_RULES, key=len, reverse=True))
+# A cap rule as an object key: quoted, or bare for the one name without a dash.
+RULE_KEY = re.compile(rf'''(?<![\w$.\-/@])(?:(["'])({RULE_NAMES})\1|(complexity))\s*:''')
+CAP_CONST = re.compile(r'\bexport\s+const\s+CAP\s*=\s*([^;\n]+)')
+
+JS_EXTENSIONS = ('.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx', '.vue', '.svelte',
+                 '.astro')
+PY_EXTENSIONS = ('.py', '.pyi')
+ESLINT_DISABLE = re.compile(r'eslint-disable(?:-next-line|-line)?(?![\w-])(.*)')
+ESLINT_INLINE = re.compile(r'/\*\s*eslint\s+(.*?)(?:\*/|$)')
+NOQA = re.compile(r'#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\b(?:\s*:\s*([A-Za-z0-9, ]+))?', re.I)
+SKIP_DIR = re.compile(r'(^|/)(vendor|node_modules)/')
+
+TRAILER = re.compile(r'^[ \t]*(?:[-*][ \t]+)?cap-exception:(.*)$', re.I | re.M)
+HIDDEN = re.compile(r'<!--.*?(?:-->|\Z)|^[ \t]*(```|~~~).*?(?:^[ \t]*\1|\Z)', re.S | re.M)
+
+
+class CheckError(Exception):
+    """The check could not run."""
+
+
+class Unreadable(Exception):
+    """A value in a config is not a literal this check can read."""
+
+
+# --- Reading a JavaScript config as text -------------------------------------------------
+
+def strip_comments(text):
+    """The text with every comment blanked to spaces, newlines kept, so offsets still hold."""
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in '"\'`':
+            i += 1
+            while i < n and text[i] != c:
+                i += 2 if text[i] == '\\' else 1
+            i += 1
+        elif text.startswith('//', i):
+            while i < n and text[i] != '\n':
+                out[i] = ' '
+                i += 1
+        elif text.startswith('/*', i):
+            end = text.find('*/', i + 2)
+            end = n if end < 0 else end + 2
+            for j in range(i, end):
+                if out[j] != '\n':
+                    out[j] = ' '
+            i = end
+        else:
+            i += 1
+    return ''.join(out)
+
+
+class Literal:
+    """Reads one JavaScript literal: a string, number, boolean, null, array or plain object."""
+
+    NUMBER = re.compile(r'-?\d+(?:\.\d+)?')
+    IDENT = re.compile(r'[A-Za-z_$][\w$]*')
+
+    def __init__(self, text, pos):
+        self.text, self.pos = text, pos
+
+    def skip(self):
+        while self.pos < len(self.text) and self.text[self.pos].isspace():
+            self.pos += 1
+
+    def peek(self):
+        self.skip()
+        return self.text[self.pos] if self.pos < len(self.text) else ''
+
+    def expect(self, char):
+        if self.peek() != char:
+            raise Unreadable(f'expected {char!r}')
+        self.pos += 1
+
+    def value(self):
+        c = self.peek()
+        if c in '"\'':
+            return self.string()
+        if c == '[':
+            return self.sequence('[', ']', self.value)
+        if c == '{':
+            return dict(self.sequence('{', '}', self.member))
+        number = self.NUMBER.match(self.text, self.pos)
+        if number:
+            self.pos = number.end()
+            return float(number.group()) if '.' in number.group() else int(number.group())
+        word = self.IDENT.match(self.text, self.pos)
+        if word and word.group() in ('true', 'false', 'null'):
+            self.pos = word.end()
+            return {'true': True, 'false': False, 'null': None}[word.group()]
+        raise Unreadable('not a literal')
+
+    def string(self):
+        quote = self.text[self.pos]
+        end = self.pos + 1
+        while end < len(self.text) and self.text[end] != quote:
+            end += 2 if self.text[end] == '\\' else 1
+        raw = self.text[self.pos + 1:end]
+        self.pos = end + 1
+        if '\\' in raw:
+            raise Unreadable('an escape inside a string')
+        return raw
+
+    def member(self):
+        if self.peek() in '"\'':
+            key = self.string()
+        else:
+            word = self.IDENT.match(self.text, self.pos)
+            if not word:
+                raise Unreadable('not a plain object key')
+            key = word.group()
+            self.pos = word.end()
+        self.expect(':')
+        return key, self.value()
+
+    def sequence(self, open_, close, item):
+        self.expect(open_)
+        items = []
+        while self.peek() != close:
+            items.append(item())
+            if self.peek() == ',':
+                self.pos += 1
+            elif self.peek() != close:
+                raise Unreadable(f'expected "," or {close!r}')
+        self.pos += 1
+        return items
+
+
+def same(a, b):
+    """Equal as JSON, so 1 and true, or 25 and 25.0, differ."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def line_of(text, pos):
+    return text.count('\n', 0, pos) + 1
+
+
+def eslint_findings(path, has_baseline):
+    """(findings, capped) for one ESLint config."""
+    text = strip_comments(path.read_text())
+    findings, named, at_cap, wrong = [], set(), set(), set()
+    for match in RULE_KEY.finditer(text):
+        rule = match.group(2) or match.group(3)
+        where = f'{path}:{line_of(text, match.start())}'
+        named.add(rule)
+        try:
+            value = Literal(text, match.end()).value()
+        except Unreadable as err:
+            findings.append(f'{where}: {rule}: cannot read the value as a literal ({err})')
+            wrong.add(rule)
+            continue
+        if rule == OFF_ALLOWED and any(same(value, off) for off in OFF_VALUES):
+            continue
+        cap = ESLINT_RULES[rule]
+        if isinstance(value, list) and len(value) == 2 and value[0] in ERROR_LEVELS and same(value[1], cap):
+            at_cap.add(rule)
+        else:
+            wrong.add(rule)
+            findings.append(f'{where}: {rule} is {json.dumps(value)}, the cap is {json.dumps(["error", cap])}')
+    if named:
+        for rule, cap in ESLINT_RULES.items():
+            if rule not in at_cap and rule not in wrong and not (rule == 'max-lines' and has_baseline):
+                findings.append(f'{path}: sets caps but not {rule} at {json.dumps(["error", cap])}')
+    return findings, bool(named)
+
+
+# --- ruff ----------------------------------------------------------------------------------
+
+def covers(selector, code):
+    return selector == 'ALL' or code.startswith(selector)
+
+
+def ruff_settings(path):
+    """ruff's settings in one file, or None when the file holds none."""
+    with path.open('rb') as handle:
+        data = tomllib.load(handle)
+    if path.name == 'pyproject.toml':
+        return data.get('tool', {}).get('ruff')
+    return data
+
+
+def ruff_tables(settings):
+    """The settings table and its `lint` table: ruff still reads lint settings at the top."""
+    lint = settings.get('lint', {})
+    return [settings, lint] if isinstance(lint, dict) else [settings]
+
+
+def ruff_capped(settings):
+    tables = ruff_tables(settings)
+    selected = [s for t in tables for key in ('select', 'extend-select') for s in t.get(key, [])]
+    if any(covers(s, c) for s in selected for c in RUFF_CODES):
+        return True
+    return any(key in t.get(table, {}) for t in tables for table, limits in RUFF_LIMITS.items()
+               for key in limits)
+
+
+def ruff_ignores_per_file(settings):
+    """Each (glob, selector) pair in per-file-ignores that covers a cap code."""
+    pairs = set()
+    for table in ruff_tables(settings):
+        for key in ('per-file-ignores', 'extend-per-file-ignores'):
+            for glob, selectors in table.get(key, {}).items():
+                pairs.update((glob, s) for s in selectors if any(covers(s, c) for c in RUFF_CODES))
+    return pairs
+
+
+def ruff_findings(path, settings):
+    tables = ruff_tables(settings)
+    findings = []
+    selected = [s for t in tables for key in ('select', 'extend-select') for s in t.get(key, [])]
+    ignored = [s for t in tables for key in ('ignore', 'extend-ignore') for s in t.get(key, [])]
+    for code in RUFF_CODES:
+        if not any(covers(s, code) for s in selected):
+            findings.append(f'{path}: sets caps but does not select {code}')
+        for selector in ignored:
+            if covers(selector, code):
+                findings.append(f'{path}: ignores {code} through "{selector}"')
+    for glob, selector in sorted(ruff_ignores_per_file(settings)):
+        findings.append(f'{path}: per-file-ignores "{glob}" ignores a cap code through "{selector}"')
+    for table, limits in RUFF_LIMITS.items():
+        for key, expected in limits.items():
+            found = [t[table][key] for t in tables if key in t.get(table, {})]
+            if not found:
+                findings.append(f'{path}: sets caps but not {table}.{key} = {expected}')
+            findings.extend(f'{path}: {table}.{key} is {json.dumps(v)}, the cap is {expected}'
+                            for v in found if not same(v, expected))
+    return findings
+
+
+def ruff_file(path, settings):
+    if not ruff_capped(settings):
+        return [], False
+    return ruff_findings(path, settings), True
+
+
+# --- values mode ---------------------------------------------------------------------------
+
+def one_tool(configs, read):
+    """Findings for one tool's root configs: each capped one checked, all capped if one is."""
+    findings, capped, uncapped = [], [], []
+    for path in configs:
+        file_findings, is_capped = read(path)
+        findings.extend(file_findings)
+        (capped if is_capped else uncapped).append(path)
+    if capped:
+        findings.extend(f'{path}: sets no caps, but {capped[0].name} beside it does, and the tool '
+                        'reads only one of them' for path in uncapped)
+    return findings, len(configs)
+
+
+def repo_findings(repo):
+    """(findings, number of files read) for one repository."""
+    has_baseline = (repo / FILE_SIZE_BASELINE).is_file()
+    eslint = [repo / n for n in ESLINT_CONFIGS if (repo / n).is_file()]
+    findings, read = one_tool(eslint, lambda p: eslint_findings(p, has_baseline))
+
+    ruff = []
+    for path in (repo / n for n in RUFF_CONFIGS if (repo / n).is_file()):
+        try:
+            settings = ruff_settings(path)
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as err:
+            findings.append(f'{path}: cannot read as TOML ({err})')
+            continue
+        if settings is not None:
+            ruff.append((path, settings))
+    more, count = one_tool([p for p, _ in ruff], lambda p: ruff_file(p, dict(ruff)[p]))
+    findings += more
+    read += count
+
+    script = repo / FILE_SIZE_SCRIPT
+    if script.is_file():
+        read += 1
+        text = strip_comments(script.read_text())
+        match = CAP_CONST.search(text)
+        if not match:
+            findings.append(f'{script}: no `export const CAP = <number>` to read')
+        elif match.group(1).strip() != str(VALUES['fileSizeCap']):
+            findings.append(f'{script}:{line_of(text, match.start())}: CAP is {match.group(1).strip()}, '
+                            f'the cap is {VALUES["fileSizeCap"]}')
+    return findings, read
+
+
+def values_mode(repos):
+    failed = 0
+    for name in repos:
+        repo = Path(name)
+        if not repo.is_dir():
+            raise CheckError(f'{name} is not a directory')
+        findings, read = repo_findings(repo)
+        for finding in findings:
+            print(finding, file=sys.stderr)
+        failed += bool(findings)
+        print(f'check-caps: {name}: {read} config files read, {len(findings)} findings')
+    if failed:
+        print('Set each cap to its value in cap-values.json in beliq-eu/.github. A function or file '
+              'that cannot meet a cap gets an exception the pull request names in a Cap-Exception line, '
+              'never a raised value.', file=sys.stderr)
+    return 1 if failed else 0
+
+
+# --- exceptions mode -----------------------------------------------------------------------
+
+def git(*args):
+    result = subprocess.run(['git', '-c', 'core.quotePath=false', *args], capture_output=True)
+    if result.returncode != 0:
+        raise CheckError(f"git {' '.join(args)}: {result.stderr.decode(errors='replace').strip()}")
+    return result.stdout.decode(errors='replace')
+
+
+def file_at(ref, path):
+    """A file's text at a commit, or None where it does not exist there."""
+    result = subprocess.run(['git', 'show', f'{ref}:{path}'], capture_output=True)
+    return result.stdout.decode(errors='replace') if result.returncode == 0 else None
+
+
+def comment_suppression(path, line):
+    """What a source line's comment suppresses: a tuple of the cap rules or codes, or None."""
+    if path.endswith(JS_EXTENSIONS):
+        names = None
+        disable = ESLINT_DISABLE.search(line)
+        if disable:
+            listed = disable.group(1).split('*/')[0].split('--')[0]
+            names = [n.strip() for n in listed.split(',') if n.strip()]
+            if not names:
+                return ('eslint', 'every rule')
+        else:
+            inline = ESLINT_INLINE.search(line)
+            if inline:
+                names = re.findall(rf'''["']?({RULE_NAMES})["']?\s*:''', inline.group(1))
+        hit = tuple(sorted({n for n in names or [] if n in ESLINT_RULES}))
+        return ('eslint', *hit) if hit else None
+    if path.endswith(PY_EXTENSIONS):
+        noqa = NOQA.search(line)
+        if not noqa:
+            return None
+        if not noqa.group(1):
+            return ('ruff', 'every rule')
+        codes = [c.strip().upper() for c in noqa.group(1).split(',') if c.strip()]
+        hit = tuple(sorted({c for c in RUFF_CODES for s in codes if covers(s, c)}))
+        return ('ruff', *hit) if hit else None
+    return None
+
+
+def diff_lines(base, head):
+    """(path, line number, '+' or '-', text) for every changed line between base and head."""
+    out = git('diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', base, head)
+    old_path = new_path = None
+    old = new = 0
+    for line in out.split('\n'):
+        if line.startswith('--- '):
+            old_path = None if line == '--- /dev/null' else line[6:]
+        elif line.startswith('+++ '):
+            new_path = None if line == '+++ /dev/null' else line[6:]
+        elif line.startswith('@@'):
+            match = re.match(r'@@ -(\d+)(?:,\d+)? \+(\d+)', line)
+            old, new = int(match.group(1)), int(match.group(2))
+        elif line.startswith('+') and new_path:
+            yield new_path, new, '+', line[1:]
+            new += 1
+        elif line.startswith('-') and old_path:
+            yield old_path, old, '-', line[1:]
+            old += 1
+
+
+def comment_exceptions(base, head):
+    added, removed, where = Counter(), Counter(), {}
+    for path, number, sign, text in diff_lines(base, head):
+        if SKIP_DIR.search(path):
+            continue
+        kind = comment_suppression(path, text)
+        if kind:
+            (added if sign == '+' else removed)[kind] += 1
+            if sign == '+':
+                where.setdefault(kind, []).append(f'{path}:{number}')
+    found = []
+    for kind, count in (added - removed).items():
+        names = ', '.join(kind[1:])
+        found.extend(f'{place}: a comment that turns off {names}' for place in where[kind][-count:])
+    return found
+
+
+def json_at(ref, path):
+    text = file_at(ref, path)
+    if text is None:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as err:
+        raise CheckError(f'{path} at {ref} is not JSON: {err}') from err
+
+
+def count_exceptions(base, head):
+    found = []
+    old, new = json_at(base, ESLINT_SUPPRESSIONS), json_at(head, ESLINT_SUPPRESSIONS)
+    for file, rules in new.items():
+        for rule, entry in rules.items():
+            before = old.get(file, {}).get(rule, {}).get('count', 0)
+            if rule in ESLINT_RULES and entry.get('count', 0) > before:
+                found.append(f'{ESLINT_SUPPRESSIONS}: {file} {rule} count {before} -> {entry.get("count")}')
+    old, new = json_at(base, FILE_SIZE_BASELINE), json_at(head, FILE_SIZE_BASELINE)
+    for file, lines in new.items():
+        before = old.get(file, 0)
+        if lines > before:
+            found.append(f'{FILE_SIZE_BASELINE}: {file} {before} -> {lines} lines')
+    return found
+
+
+def per_file_exceptions(base, head):
+    found = []
+    for name in RUFF_CONFIGS:
+        pairs = []
+        for ref in (base, head):
+            text = file_at(ref, name)
+            settings = None
+            if text is not None:
+                try:
+                    data = tomllib.loads(text)
+                except tomllib.TOMLDecodeError as err:
+                    raise CheckError(f'{name} at {ref} is not TOML: {err}') from err
+                settings = data.get('tool', {}).get('ruff') if name == 'pyproject.toml' else data
+            pairs.append(ruff_ignores_per_file(settings) if settings else set())
+        found.extend(f'{name}: per-file-ignores "{glob}" adds "{selector}"'
+                     for glob, selector in sorted(pairs[1] - pairs[0]))
+    return found
+
+
+def reasons(body):
+    visible = HIDDEN.sub('', body or '')
+    return [m.group(1).strip().strip('`').strip() for m in TRAILER.finditer(visible)]
+
+
+def exceptions_mode(base, head):
+    found = comment_exceptions(base, head) + count_exceptions(base, head) + per_file_exceptions(base, head)
+    summary = f'check-caps: {len(found)} new exceptions to a cap'
+    if not found:
+        print(summary)
+        return 0
+    given = [r for r in reasons(os.environ.get('PR_BODY', '')) if r]
+    for line in found:
+        print(line, file=sys.stdout if given else sys.stderr)
+    if given:
+        for reason in given:
+            print(f'Cap-Exception: {reason}')
+        print(summary)
+        return 0
+    print('Split the function or file instead, or add a "Cap-Exception: <why this one cannot meet the cap>" '
+          'line to the pull request body.', file=sys.stderr)
+    print('A re-run of this job reads the pull request body as it was when the run started. After editing it, '
+          'push a commit or close and reopen the pull request, unless the calling workflow also runs on `edited`.',
+          file=sys.stderr)
+    print(summary)
+    return 1
+
+
+def main(argv):
+    if len(argv) >= 3 and argv[1] == 'values':
+        return values_mode(argv[2:])
+    if len(argv) == 4 and argv[1] == 'exceptions':
+        return exceptions_mode(argv[2], argv[3])
+    print('usage: check-caps.py values <repo>... | check-caps.py exceptions <base> <head>', file=sys.stderr)
+    return 2
+
+
+try:
+    sys.exit(main(sys.argv))
+except CheckError as err:
+    print(f'check-caps: {err}', file=sys.stderr)
+    sys.exit(2)
