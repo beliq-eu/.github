@@ -253,6 +253,9 @@ class Exceptions(Base):
         subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=GIT_ENV)
         commit('base')
         for path, content in head.items():
+            if content is None:
+                (repo / path).unlink()
+                continue
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             (repo / path).write_text(content)
         commit('head')
@@ -309,25 +312,49 @@ class Exceptions(Base):
 
     def test_a_higher_suppression_count_is_refused_and_a_lower_one_passes(self):
         self.assert_refused({'eslint-suppressions.json': json.dumps({'src/a.ts': {'complexity': {'count': 2}}})},
-                            'complexity count 1 -> 2 (src/a.ts)')
-        self.assert_refused({'eslint-suppressions.json': json.dumps(
-            {'src/a.ts': {'complexity': {'count': 1}}, 'src/c.ts': {'max-depth': {'count': 1}}})},
-            'max-depth count 0 -> 1 (src/c.ts)')
+                            'src/a.ts complexity count 1 -> 2')
+        self.assert_refused({'eslint-suppressions.json': json.dumps({'src/c.ts': {'max-depth': {'count': 1}}})},
+                            'src/c.ts max-depth count 0 -> 1')
         code, _, err = self.run_exceptions({'eslint-suppressions.json': '{}'})
         self.assertEqual(code, 0, err)
 
-    def test_a_suppression_moved_to_a_renamed_file_passes(self):
-        code, _, err = self.run_exceptions(
-            {'eslint-suppressions.json': json.dumps({'src/renamed.ts': {'complexity': {'count': 1}}})})
+    def test_a_suppression_moved_to_a_renamed_file_passes_and_to_another_file_is_refused(self):
+        renamed = {'src/a.ts': None, 'src/renamed.ts': self.BASE['src/a.ts'],
+                   'eslint-suppressions.json': json.dumps({'src/renamed.ts': {'complexity': {'count': 1}}})}
+        code, _, err = self.run_exceptions(renamed)
         self.assertEqual(code, 0, err)
+        self.assert_refused({'eslint-suppressions.json': json.dumps({'src/other.ts': {'complexity': {'count': 1}}})},
+                            'src/other.ts complexity count 0 -> 1')
 
-    def test_a_new_file_size_record_is_refused_and_a_raised_or_moved_one_passes(self):
+    def test_a_new_file_size_record_is_refused_and_a_raised_or_renamed_one_passes(self):
         self.assert_refused({'file-size-baseline.json': json.dumps({'src/big.ts': 1200, 'src/new.ts': 1100})},
-                            '1 -> 2 files (src/new.ts)')
-        for records in ({'src/big.ts': 1300}, {'src/big.ts': 1100}, {'src/moved.ts': 1200}):
-            with self.subTest(records):
-                code, _, err = self.run_exceptions({'file-size-baseline.json': json.dumps(records)})
-                self.assertEqual(code, 0, err)
+                            'src/new.ts is new, at 1100 lines')
+        self.assert_refused({'file-size-baseline.json': json.dumps({'src/new.ts': 1100})},
+                            'src/new.ts is new, at 1100 lines')
+        self.BASE = {**Exceptions.BASE, 'src/big.ts': 'x\n' * 30}
+        try:
+            for records, files in (({'src/big.ts': 1300}, {}), ({'src/big.ts': 1100}, {}),
+                                   ({'src/moved.ts': 1200}, {'src/big.ts': None, 'src/moved.ts': 'x\n' * 30})):
+                with self.subTest(records):
+                    code, _, err = self.run_exceptions({'file-size-baseline.json': json.dumps(records), **files})
+                    self.assertEqual(code, 0, err)
+        finally:
+            del self.BASE
+
+    def test_a_noqa_moved_to_another_function_or_file_is_refused(self):
+        self.BASE = {**Exceptions.BASE, 'app/b.py': f'def b(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'}
+        try:
+            self.assert_refused({'app/b.py': 'def b(x):\n    return x\n\n\n'
+                                             f'def c(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'},
+                                'app/b.py:5: a comment that turns off PLR0913 for a line')
+            self.assert_refused({'app/b.py': 'def b(x):\n    return x\n',
+                                 'app/c.py': f'def b(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'},
+                                'app/c.py:1: a comment that turns off PLR0913 for a line')
+            code, _, err = self.run_exceptions(
+                {'app/b.py': None, 'app/renamed.py': f'def b(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'})
+            self.assertEqual(code, 0, err)
+        finally:
+            del self.BASE
 
     def test_a_new_block_that_turns_function_length_off_is_refused(self):
         config = "export default [{ files: ['test/**'], rules: { 'max-lines-per-function': 'off' } }];\n"

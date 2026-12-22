@@ -32,16 +32,19 @@ cap, unless the pull request body has a `Cap-Exception: <reason>` line. A new ex
 - a noqa comment, ruff's or flake8's file-wide one included, that names a cap code or names
   no code at all;
 - one more block in a root ESLint config that turns `max-lines-per-function` off;
-- a higher total count for a cap rule in eslint-suppressions.json;
-- more files in file-size-baseline.json. A recorded file whose record rises is not an
+- a higher count for a file and cap rule in eslint-suppressions.json;
+- a file new to file-size-baseline.json. A recorded file whose record rises is not an
   exception: the record shows the growth in the diff, where the pull request says why.
 
-Comments, suppression counts and records are each counted over the whole pull request, so a
-line that is edited or moved, or an entry moved to a renamed file, needs no Cap-Exception line.
-A pull request that removes one and adds another passes too. A comment that moves from one
-line to a whole file counts as new. ruff's `per-file-ignores` takes no cap code at all: the
-values mode refuses it. A Cap-Exception line inside an HTML comment or a fenced code
-block does not count, so a pull request template can show it.
+A renamed file keeps the comments and entries of its old path. Within one file, an added
+comment is matched by a removed one of the same kind, and on a line that starts a function or
+class, by one on the same function or class, so an edited line keeps its comment. An ESLint
+comment above a function names no function, so one removed and another added in the same file
+match. A comment that moves from one line to a whole file counts as new. ruff's
+`per-file-ignores` takes no cap code at all: the values mode refuses it.
+
+A Cap-Exception line inside an HTML comment or a fenced code block does not count, so a pull
+request template can show it.
 
 Usage: check-caps.py values <repo>...
        check-caps.py exceptions <base> <head>
@@ -455,19 +458,39 @@ def diff_lines(base, head):
                 new_left = int(hunk.group(4) or 1)
 
 
-def comment_exceptions(base, head):
+def renames(base, head):
+    """Each renamed file's new path mapped to its old one, as git finds them."""
+    fields = git('diff', '--name-status', '-M', '-z', base, head).split('\0')
+    moved, i = {}, 0
+    while i < len(fields) and fields[i]:
+        if fields[i].startswith('R'):
+            moved[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return moved
+
+
+OWNER = re.compile(r'^\s*(?:export\s+)?(?:async\s+)?(?:def|class|function\*?)\s+([\w$]+)')
+
+
+def comment_exceptions(base, head, moved):
+    """Comments that turn a cap off, added and not matched by one removed from the same file
+    and, where the line names it, the same function or class."""
     added, removed, where = Counter(), Counter(), {}
     for path, number, sign, text in diff_lines(base, head):
         kind = comment_suppression(path, text)
         if kind:
-            (added if sign == '+' else removed)[kind] += 1
+            owner = OWNER.match(text)
+            key = (moved.get(path, path) if sign == '+' else path, owner and owner.group(1), kind)
+            (added if sign == '+' else removed)[key] += 1
             if sign == '+':
-                where.setdefault(kind, []).append(f'{path}:{number}')
+                where.setdefault(key, []).append(f'{path}:{number}')
     found = []
-    for kind, count in (added - removed).items():
-        tool, scope, *names = kind
+    for key, count in (added - removed).items():
+        tool, scope, *names = key[2]
         found.extend(f'{place}: a comment that turns off {", ".join(names)} for a {scope}'
-                     for place in where[kind][-count:])
+                     for place in where[key][-count:])
     return found
 
 
@@ -481,22 +504,20 @@ def json_at(ref, path):
         raise CheckError(f'{path} at {ref} is not JSON: {err}') from err
 
 
-def count_exceptions(base, head):
-    """New suppressions and file-length records. A total per rule, and a number of records, so
-    that an entry moved to a renamed file passes."""
+def count_exceptions(base, head, moved):
+    """A higher suppression count for a file and cap rule, and a file new to the file-length
+    records. A renamed file keeps the entries of its old path."""
     found = []
     old, new = json_at(base, ESLINT_SUPPRESSIONS), json_at(head, ESLINT_SUPPRESSIONS)
-    for rule in ESLINT_RULES:
-        before, after = (sum(rules.get(rule, {}).get('count', 0) for rules in data.values())
-                         for data in (old, new))
-        if after > before:
-            files = sorted(f for f, rules in new.items()
-                           if rules.get(rule, {}).get('count', 0) > old.get(f, {}).get(rule, {}).get('count', 0))
-            found.append(f'{ESLINT_SUPPRESSIONS}: {rule} count {before} -> {after} ({", ".join(files)})')
+    for file, rules in new.items():
+        before = old.get(moved.get(file, file), {})
+        for rule in ESLINT_RULES:
+            count, was = rules.get(rule, {}).get('count', 0), before.get(rule, {}).get('count', 0)
+            if count > was:
+                found.append(f'{ESLINT_SUPPRESSIONS}: {file} {rule} count {was} -> {count}')
     old, new = json_at(base, FILE_SIZE_BASELINE), json_at(head, FILE_SIZE_BASELINE)
-    if len(new) > len(old):
-        added = sorted(set(new) - set(old))
-        found.append(f'{FILE_SIZE_BASELINE}: {len(old)} -> {len(new)} files ({", ".join(added)})')
+    found.extend(f'{FILE_SIZE_BASELINE}: {file} is new, at {lines} lines'
+                 for file, lines in new.items() if moved.get(file, file) not in old)
     return found
 
 
@@ -531,7 +552,9 @@ def reasons(body):
 
 
 def exceptions_mode(base, head):
-    found = comment_exceptions(base, head) + count_exceptions(base, head) + config_exceptions(base, head)
+    moved = renames(base, head)
+    found = (comment_exceptions(base, head, moved) + count_exceptions(base, head, moved)
+             + config_exceptions(base, head))
     summary = f'check-caps: {len(found)} new exceptions to a cap'
     if not found:
         print(summary)

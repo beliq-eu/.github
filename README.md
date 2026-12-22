@@ -572,15 +572,18 @@ request adds. A new exception to a cap needs a `Cap-Exception: <reason>` line in
 - a `# noqa` comment, or ruff's or flake8's file-wide one, that names a cap code or names no
   code;
 - one more block in a root ESLint config that turns `max-lines-per-function` off;
-- a higher total count for a cap rule in `eslint-suppressions.json`;
-- more files in `file-size-baseline.json`. A recorded file whose record rises needs no line:
+- a higher count for a file and cap rule in `eslint-suppressions.json`;
+- a file new to `file-size-baseline.json`. A recorded file whose record rises needs no line:
   the record shows the growth in the diff, and the pull request says why.
 
-Comments, suppression counts and records are each counted over the whole pull request, so an
-edited or moved line, or an entry moved to a renamed file, needs no line. So does a pull
-request that removes one exception and adds another. A comment that moves from one line to a
-whole file counts as new. ruff's `per-file-ignores` takes no cap code, with or without the
-line: the values check refuses it. The body is read as with the new-dependency check, and a `Cap-Exception:`
+A renamed file keeps the comments and entries of its old path. Within one file, an added
+comment is matched by a removed one of the same kind, and on a line that starts a function or
+class, by one on the same function or class, so an edited line keeps its comment. An ESLint
+comment above a function names no function, so one removed and another added in the same file
+match. A comment that moves from one line to a whole file counts as new. ruff's
+`per-file-ignores` takes no cap code, with or without the line: the values check refuses it.
+
+The body is read as with the new-dependency check, and a `Cap-Exception:`
 line inside an HTML comment or a fenced code block does not count. Locally:
 `python3 scripts/check-caps.py values ../<repo> ...`,
 `PR_BODY="..." python3 scripts/check-caps.py exceptions <base> <head>` in a repo, and
