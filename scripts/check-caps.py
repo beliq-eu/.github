@@ -31,14 +31,16 @@ cap, unless the pull request body has a `Cap-Exception: <reason>` line. A new ex
   or an `eslint-disable` that names no rule and so turns every rule off;
 - a noqa comment, ruff's or flake8's file-wide one included, that names a cap code or names
   no code at all;
-- a new entry in ruff's `per-file-ignores` that covers a cap code;
+- one more block in a root ESLint config that turns `max-lines-per-function` off;
 - a higher total count for a cap rule in eslint-suppressions.json;
 - more files in file-size-baseline.json. A recorded file whose record rises is not an
   exception: the record shows the growth in the diff, where the pull request says why.
 
 Comments, suppression counts and records are each counted over the whole pull request, so a
 line that is edited or moved, or an entry moved to a renamed file, needs no Cap-Exception line.
-A pull request that removes one and adds another passes too. A Cap-Exception line inside an HTML comment or a fenced code
+A pull request that removes one and adds another passes too. A comment that moves from one
+line to a whole file counts as new. ruff's `per-file-ignores` takes no cap code at all: the
+values mode refuses it. A Cap-Exception line inside an HTML comment or a fenced code
 block does not count, so a pull request template can show it.
 
 Usage: check-caps.py values <repo>...
@@ -391,59 +393,71 @@ def file_at(ref, path):
 
 
 def comment_suppression(path, line):
-    """What a source line's comment suppresses: a tuple of the cap rules or codes, or None."""
+    """What a source line's comment turns off, as (tool, scope, rule or code...), or None.
+
+    The scope is part of the answer, so a comment that moves from one line to a whole file
+    counts as a new exception."""
     if path.endswith(JS_EXTENSIONS):
-        names = None
         disable = ESLINT_DISABLE.search(line)
         if disable:
+            scope = 'line' if disable.group(0).startswith(('eslint-disable-line', 'eslint-disable-next-line')) \
+                else 'file'
             listed = disable.group(1).split('*/')[0].split('--')[0]
             names = [n.strip() for n in listed.split(',') if n.strip()]
             if not names:
-                return ('eslint', 'every rule')
+                return ('eslint', scope, 'every rule')
         else:
             inline = ESLINT_INLINE.search(line)
-            if inline:
-                names = re.findall(rf'''["']?({RULE_NAMES})["']?\s*:''', inline.group(1))
-        hit = tuple(sorted({n for n in names or [] if n in ESLINT_RULES}))
-        return ('eslint', *hit) if hit else None
+            if not inline:
+                return None
+            scope = 'file'
+            names = re.findall(rf'''["']?({RULE_NAMES})["']?\s*:''', inline.group(1))
+        hit = tuple(sorted({n for n in names if n in ESLINT_RULES}))
+        return ('eslint', scope, *hit) if hit else None
     if path.endswith(PY_EXTENSIONS):
         noqa = NOQA.search(line)
         if not noqa:
             return None
+        scope = 'file' if re.match(r'#\s*(ruff|flake8)', noqa.group(0), re.I) else 'line'
         if not noqa.group(1):
-            return ('ruff', 'every rule')
-        codes = [c.strip().upper() for c in noqa.group(1).split(',') if c.strip()]
+            return ('ruff', scope, 'every rule')
+        codes = [c.upper() for c in re.split(r'[,\s]+', noqa.group(1)) if c]
         hit = tuple(sorted({c for c in RUFF_CODES for s in codes if covers(s, c)}))
-        return ('ruff', *hit) if hit else None
+        return ('ruff', scope, *hit) if hit else None
     return None
 
 
+HUNK = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
 def diff_lines(base, head):
-    """(path, line number, '+' or '-', text) for every changed line between base and head."""
-    out = git('diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', base, head)
-    old_path = new_path = None
-    old = new = 0
-    for line in out.split('\n'):
-        if line.startswith('--- '):
-            old_path = None if line == '--- /dev/null' else line[6:]
-        elif line.startswith('+++ '):
-            new_path = None if line == '+++ /dev/null' else line[6:]
-        elif line.startswith('@@'):
-            match = re.match(r'@@ -(\d+)(?:,\d+)? \+(\d+)', line)
-            old, new = int(match.group(1)), int(match.group(2))
-        elif line.startswith('+') and new_path:
-            yield new_path, new, '+', line[1:]
-            new += 1
-        elif line.startswith('-') and old_path:
-            yield old_path, old, '-', line[1:]
-            old += 1
+    """(path, line number, '+' or '-', text) for every changed line of a source file."""
+    names = git('diff', '--name-only', '--no-renames', '-z', base, head).split('\0')
+    for path in names:
+        if not path or SKIP_DIR.search(path) or not path.endswith(JS_EXTENSIONS + PY_EXTENSIONS):
+            continue
+        out = git('diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', base, head, '--',
+                  f':(literal){path}')
+        old = new = old_left = new_left = 0
+        for line in out.split('\n'):
+            if old_left or new_left:
+                if line.startswith('-'):
+                    yield path, old, '-', line[1:]
+                    old, old_left = old + 1, old_left - 1
+                elif line.startswith('+'):
+                    yield path, new, '+', line[1:]
+                    new, new_left = new + 1, new_left - 1
+                continue
+            hunk = HUNK.match(line)
+            if hunk:
+                old, new = int(hunk.group(1)), int(hunk.group(3))
+                old_left = int(hunk.group(2) or 1)
+                new_left = int(hunk.group(4) or 1)
 
 
 def comment_exceptions(base, head):
     added, removed, where = Counter(), Counter(), {}
     for path, number, sign, text in diff_lines(base, head):
-        if SKIP_DIR.search(path):
-            continue
         kind = comment_suppression(path, text)
         if kind:
             (added if sign == '+' else removed)[kind] += 1
@@ -451,8 +465,9 @@ def comment_exceptions(base, head):
                 where.setdefault(kind, []).append(f'{path}:{number}')
     found = []
     for kind, count in (added - removed).items():
-        names = ', '.join(kind[1:])
-        found.extend(f'{place}: a comment that turns off {names}' for place in where[kind][-count:])
+        tool, scope, *names = kind
+        found.extend(f'{place}: a comment that turns off {", ".join(names)} for a {scope}'
+                     for place in where[kind][-count:])
     return found
 
 
@@ -485,22 +500,28 @@ def count_exceptions(base, head):
     return found
 
 
-def per_file_exceptions(base, head):
+def off_blocks(text):
+    """How often a config turns the function-length cap off."""
+    text = strip_comments(text)
+    count = 0
+    for match in RULE_KEY.finditer(text):
+        if (match.group(2) or match.group(3)) != OFF_ALLOWED:
+            continue
+        try:
+            value = Literal(text, match.end()).value()
+        except Unreadable:
+            continue
+        count += any(same(value, off) for off in OFF_VALUES)
+    return count
+
+
+def config_exceptions(base, head):
+    """A new block in a root ESLint config that turns the function-length cap off."""
     found = []
-    for name in RUFF_CONFIGS:
-        pairs = []
-        for ref in (base, head):
-            text = file_at(ref, name)
-            settings = None
-            if text is not None:
-                try:
-                    data = tomllib.loads(text)
-                except tomllib.TOMLDecodeError as err:
-                    raise CheckError(f'{name} at {ref} is not TOML: {err}') from err
-                settings = data.get('tool', {}).get('ruff') if name == 'pyproject.toml' else data
-            pairs.append(ruff_ignores_per_file(settings) if settings else set())
-        found.extend(f'{name}: per-file-ignores "{glob}" adds "{selector}"'
-                     for glob, selector in sorted(pairs[1] - pairs[0]))
+    for name in ESLINT_CONFIGS:
+        before, after = (off_blocks(file_at(ref, name) or '') for ref in (base, head))
+        if after > before:
+            found.append(f'{name}: {OFF_ALLOWED} turned off in {after} blocks, {before} before')
     return found
 
 
@@ -510,7 +531,7 @@ def reasons(body):
 
 
 def exceptions_mode(base, head):
-    found = comment_exceptions(base, head) + count_exceptions(base, head) + per_file_exceptions(base, head)
+    found = comment_exceptions(base, head) + count_exceptions(base, head) + config_exceptions(base, head)
     summary = f'check-caps: {len(found)} new exceptions to a cap'
     if not found:
         print(summary)

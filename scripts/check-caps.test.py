@@ -281,14 +281,12 @@ class Exceptions(Base):
         self.assertEqual(code, 0, err)
 
     def test_an_edited_line_that_keeps_its_noqa_passes(self):
-        repo_base = dict(self.BASE)
-        repo_base['app/b.py'] = f'def b(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'
-        self.BASE, saved = repo_base, self.BASE
+        self.BASE = {**Exceptions.BASE, 'app/b.py': f'def b(x, y, z, u, v, w, q):  {NOQA}: PLR0913\n    return x\n'}
         try:
             code, _, err = self.run_exceptions(
                 {'app/b.py': f'def b(x, y, z, u, v, w, r):  {NOQA}: PLR0913\n    return x\n'})
         finally:
-            self.BASE = saved
+            del self.BASE
         self.assertEqual(code, 0, err)
 
     def test_eslint_comments_naming_a_cap_rule_are_refused(self):
@@ -331,9 +329,41 @@ class Exceptions(Base):
                 code, _, err = self.run_exceptions({'file-size-baseline.json': json.dumps(records)})
                 self.assertEqual(code, 0, err)
 
-    def test_a_new_per_file_ignore_of_a_cap_code_is_refused(self):
-        text = PYPROJECT + '\n[tool.ruff.lint.per-file-ignores]\n"scripts/**" = ["PLR0915"]\n'
-        self.assert_refused({'pyproject.toml': text}, 'per-file-ignores "scripts/**" adds "PLR0915"')
+    def test_a_new_block_that_turns_function_length_off_is_refused(self):
+        config = "export default [{ files: ['test/**'], rules: { 'max-lines-per-function': 'off' } }];\n"
+        self.BASE = {**Exceptions.BASE, 'eslint.config.mjs': config}
+        try:
+            self.assert_refused({'eslint.config.mjs': config.replace('];', ", { files: ['src/**'], rules: "
+                                                                     "{ 'max-lines-per-function': 'off' } }];")},
+                                'max-lines-per-function turned off in 2 blocks, 1 before')
+            code, _, err = self.run_exceptions({'eslint.config.mjs': config.replace('test/**', 'tests/**')})
+            self.assertEqual(code, 0, err)
+        finally:
+            del self.BASE
+
+    def test_a_comment_widened_from_a_line_to_the_file_is_refused(self):
+        self.BASE = {**Exceptions.BASE, 'app/b.py': f'def b(x):  {NOQA}: C901\n    return x\n'}
+        try:
+            self.assert_refused({'app/b.py': f'# ruff: {NOQA[2:]}: C901\ndef b(x):\n    return x\n'},
+                                'app/b.py:1: a comment that turns off C901 for a file')
+        finally:
+            del self.BASE
+
+    def test_codes_separated_by_spaces_are_read(self):
+        self.assert_refused({'app/b.py': f'def b(x):  {NOQA}: E501 C901\n    return x\n'},
+                            'a comment that turns off C901 for a line')
+
+    def test_a_content_line_that_looks_like_a_diff_header_does_not_hide_a_comment(self):
+        self.BASE = {**Exceptions.BASE, 'src/a.ts': 'const q = `\n-- old filter\n`;\n'}
+        try:
+            self.assert_refused({'src/a.ts': f'const q = `\n++ new\n`;\n// {DISABLE}-next-line complexity\n'},
+                                'src/a.ts:4: a comment that turns off complexity for a line')
+        finally:
+            del self.BASE
+
+    def test_a_comment_in_a_path_with_a_space_is_read(self):
+        self.assert_refused({'src/legacy code/parse.ts': f'// {DISABLE}-next-line max-depth\nexport const p = 1;\n'},
+                            'src/legacy code/parse.ts:1: a comment that turns off max-depth')
 
     def test_a_line_hidden_in_a_comment_or_without_a_reason_does_not_count(self):
         head = {'app/b.py': f'def b(x):  {NOQA}: C901\n    return x\n'}

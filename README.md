@@ -571,14 +571,16 @@ request adds. A new exception to a cap needs a `Cap-Exception: <reason>` line in
   or an `eslint-disable` that names no rule, which turns every rule off;
 - a `# noqa` comment, or ruff's or flake8's file-wide one, that names a cap code or names no
   code;
-- a new entry in ruff's `per-file-ignores` that covers a cap code;
+- one more block in a root ESLint config that turns `max-lines-per-function` off;
 - a higher total count for a cap rule in `eslint-suppressions.json`;
 - more files in `file-size-baseline.json`. A recorded file whose record rises needs no line:
   the record shows the growth in the diff, and the pull request says why.
 
 Comments, suppression counts and records are each counted over the whole pull request, so an
 edited or moved line, or an entry moved to a renamed file, needs no line. So does a pull
-request that removes one exception and adds another. The body is read as with the new-dependency check, and a `Cap-Exception:`
+request that removes one exception and adds another. A comment that moves from one line to a
+whole file counts as new. ruff's `per-file-ignores` takes no cap code, with or without the
+line: the values check refuses it. The body is read as with the new-dependency check, and a `Cap-Exception:`
 line inside an HTML comment or a fenced code block does not count. Locally:
 `python3 scripts/check-caps.py values ../<repo> ...`,
 `PR_BODY="..." python3 scripts/check-caps.py exceptions <base> <head>` in a repo, and
