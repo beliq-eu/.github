@@ -454,7 +454,8 @@ age: a branch has no release date, and Renovate holds an update it cannot date.
 
 A private repository calls it with `with: public-scrub: false`. The scrub enforces what may
 appear in a public repository; the other checks run either way. A repository turns the
-`no-test` job on by naming its source directories, for example `with: source-paths: src/`.
+`no-test` job on by naming its source directories and files, for example
+`with: source-paths: src/ index.js`.
 
 Six jobs:
 
@@ -657,8 +658,9 @@ A bug that comes back is the costly kind, and a test that fails without the fix 
 it out. No check can tell a bug fix from any other change, so this one asks every untested
 source change for its reason, where a reviewer reads it.
 
-- Source: a file under one of the caller's `source-paths` with a code extension (`.py`,
-  `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.php`) that is not a test.
+- Source: a file named in the caller's `source-paths`, or under a directory named there, with
+  a code extension (`.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`,
+  `.php`) that is not a test.
 - Test: any file in the repository with a `test`, `tests`, `e2e` or `__tests__` directory on
   its path, or named `*.test.*`, `*.spec.*`, `test_*.py` or `*_test.py`. A new fixture under a
   test directory counts; Markdown there does not.

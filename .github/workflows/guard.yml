@@ -37,10 +37,10 @@ on:
         default: false
       source-paths:
         description: >-
-          Path prefixes, separated by spaces, that hold the repository's source code. On a pull
-          request by a person, the no-test job fails when a code file under one of them is added
-          or changed, no test file is, and the body has no `No-Test: <reason>` line. Empty, the
-          default, skips the job.
+          Paths, separated by spaces, of the directories and files that hold the repository's
+          source code. On a pull request by a person, the no-test job fails when a code file
+          named there or under one of them is added or changed, no test file is, and the body
+          has no `No-Test: <reason>` line. Empty, the default, skips the job.
         type: string
         default: ''
 
