@@ -1,0 +1,67 @@
+name: Tag version
+
+# Called from a repo's own workflow when a tag is pushed. Fails when the tag does not name the
+# version that each manifest holds and that the changelog's first `## ` heading names. Caller:
+#
+#   on:
+#     push:
+#       tags: ['**']
+#   permissions:
+#     contents: read
+#   jobs:
+#     tag-version:
+#       uses: beliq-eu/.github/.github/workflows/tag-version.yml@<commit> # main
+#       with:
+#         manifests: composer.json
+#
+# Pin the commit, as for guard.yml: the job runs the script at the commit the caller pinned.
+
+on:
+  workflow_call:
+    inputs:
+      manifests:
+        description: >-
+          Paths, separated by spaces, of the files that hold the version: package.json or
+          composer.json (its `version`), a WordPress plugin's main .php file (its `Version:`
+          header), readme.txt (its `Stable tag:`), or a Make app's base.json (the version in
+          its `User-Agent`, `<app>/<version>`).
+        type: string
+        required: true
+      changelog:
+        description: The changelog whose first `## ` heading names the version.
+        type: string
+        default: CHANGELOG.md
+
+permissions:
+  contents: read
+
+jobs:
+  # Only a tag names a version. On a branch the job is skipped.
+  tag-version:
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .guard
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: The tag names the version of each manifest and of the changelog
+        env:
+          TAG: ${{ github.ref_name }}
+          CHANGELOG: ${{ inputs.changelog }}
+          MANIFESTS: ${{ inputs.manifests }}
+        run: |
+          read -ra manifests <<< "$MANIFESTS"
+          node .guard/scripts/check-tag-version.mjs "$TAG" "$CHANGELOG" "${manifests[@]}"
