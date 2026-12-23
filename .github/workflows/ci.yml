@@ -107,7 +107,7 @@ jobs:
       - name: Test the checks
         run: >-
           node --test scripts/check-public-scrub.test.mjs scripts/check-hidden-text.test.mjs
-          scripts/check-session-paths.test.mjs
+          scripts/check-session-paths.test.mjs scripts/check-tag-version.test.mjs
 
       # Includes one case against the real npm, PyPI and Packagist, to prove the answers
       # still have the shape the check reads.

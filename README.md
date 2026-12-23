@@ -680,3 +680,39 @@ started, unless the calling workflow also runs on `pull_request` `edited`. Local
 - In each repo's own CI, through the `content` job of `guard.yml`.
 - In `.github/workflows/ci.yml`, job `content`, over this repo and a fresh clone of every
   non-fork repo of the account, on each push and pull request here and daily at 04:23 UTC.
+
+## Tag version
+
+`.github/workflows/tag-version.yml` is a reusable workflow for a repo whose releases are made
+by hand, such as a shop plugin uploaded to its store. The repo calls it from a workflow of its
+own on every pushed tag, and it fails when the tag does not name the version that each
+manifest holds and that the changelog's first `## ` heading names:
+
+```yaml
+on:
+  push:
+    tags: ['**']
+permissions:
+  contents: read
+jobs:
+  tag-version:
+    uses: beliq-eu/.github/.github/workflows/tag-version.yml@<commit> # main
+    with:
+      manifests: composer.json
+```
+
+Pin it to a commit, as for the guard. A tag `v1.2.3` or `1.2.3` names version 1.2.3. A
+heading names the version it starts with: `## 1.2.3`, `## 1.2.3 (2026-12-17)`,
+`## 1.2.3 - 2026-12-17` and `## [1.2.3]` all name 1.2.3, and `## Unreleased` names none, so
+a tag pushed before the changelog was moved to the new version fails.
+
+`manifests` lists one or more files, separated by spaces; `changelog` defaults to
+`CHANGELOG.md`. The script, `scripts/check-tag-version.mjs`, reads a version from:
+
+- `package.json` and `composer.json`: the `version` field.
+- a WordPress plugin's main `.php` file: its `Version:` header.
+- `readme.txt`: its `Stable tag:`.
+- a Make app's `base.json`: the version in its `User-Agent`, `<app>/<version>`.
+
+The check runs after the tag is pushed, so a red run means the tag and the files disagree:
+fix the files or move the tag before the upload to the store.
