@@ -6,14 +6,15 @@ it out. No check can tell a bug fix from any other change, so this one asks the 
 question: a pull request that adds or modifies source and adds or modifies no test needs a
 `No-Test: <reason>` line in its body, where a reviewer reads it.
 
-A source file sits under one of the path prefixes given, has one of CODE_EXTENSIONS, and is
-not itself a test. A test file is any file in the repo with a directory named in TEST_DIRS on
+A source file is one of the paths given or sits under one of them, has one of CODE_EXTENSIONS,
+and is not itself a test. A path names a directory or a single file, such as a repository's
+entry point at its root. A test file is any file in the repo with a directory named in TEST_DIRS on
 its path, or a name TEST_NAME matches; fixtures under a test directory count, Markdown there
 does not. A deleted file needs no test, so only added and modified files are read. A rename
 reads as a deletion and an addition. A No-Test line inside an HTML comment or a fenced code
 block does not count, so a pull request template can show the line without meeting it.
 
-Usage: check-untested-source.py <base> <head> <path prefix>...
+Usage: check-untested-source.py <base> <head> <path>...
 The pull request body comes from the PR_BODY environment variable.
 Exit codes: 0 clean, 1 findings, 2 the check itself could not run.
 The output names changed files, which the pull request already shows.
@@ -59,7 +60,8 @@ def is_test(path):
 
 
 def is_source(path, prefixes):
-    return path.endswith(CODE_EXTENSIONS) and path.startswith(prefixes) and not is_test(path)
+    under = any(path == p or path.startswith(p + '/') for p in prefixes)
+    return under and path.endswith(CODE_EXTENSIONS) and not is_test(path)
 
 
 def reasons(body):
@@ -69,16 +71,16 @@ def reasons(body):
 
 
 def prefix(path):
-    """A path as git prints it, with one trailing slash: `./src` and `src/` give `src/`."""
+    """A path as git prints it, without a trailing slash: `./src` and `src/` give `src`."""
     normal = posixpath.normpath(path).strip('/')
     if normal in ('', '.') or normal.startswith('..'):
-        raise CheckError(f'{path!r} is not a directory inside the repository')
-    return normal + '/'
+        raise CheckError(f'{path!r} is not a path inside the repository')
+    return normal
 
 
 def main(argv):
     if len(argv) < 4:
-        print('usage: check-untested-source.py <base> <head> <path prefix>...', file=sys.stderr)
+        print('usage: check-untested-source.py <base> <head> <path>...', file=sys.stderr)
         return 2
     prefixes = tuple(prefix(p) for p in argv[3:])
     files = changed_files(argv[1], argv[2])

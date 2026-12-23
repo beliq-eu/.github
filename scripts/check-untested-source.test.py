@@ -131,7 +131,7 @@ class UntestedSourceCheck(unittest.TestCase):
         for bad in ('.', '/', '../src'):
             code, _, err = self.run_check({'src/route.ts': 'export const a = 2;\n'}, prefixes=(bad,))
             self.assertEqual(code, 2, bad)
-            self.assertIn('is not a directory inside the repository', err)
+            self.assertIn('is not a path inside the repository', err)
 
     def test_a_test_file_under_a_source_prefix_is_a_test_not_source(self):
         code, out, err = self.run_check({'src/route.test.ts': 'test("a", () => {});\n'})
@@ -149,6 +149,15 @@ class UntestedSourceCheck(unittest.TestCase):
 
     def test_a_prefix_matches_whole_directory_names_only(self):
         code, _, err = self.run_check({'application/x.py': 'x = 1\n', 'srcs/y.ts': 'export {};\n'})
+        self.assertEqual(code, 0, err)
+
+    def test_a_file_path_names_that_one_file(self):
+        code, _, err = self.run_check({'runner.mjs': 'export const a = 2;\n'}, prefixes=('runner.mjs',))
+        self.assertEqual(code, 1)
+        self.assertIn('  runner.mjs\n', err)
+
+    def test_a_file_path_matches_no_longer_name(self):
+        code, _, err = self.run_check({'index.jsx': 'export {};\n'}, prefixes=('index.js',))
         self.assertEqual(code, 0, err)
 
     def test_deleting_source_needs_no_test(self):
