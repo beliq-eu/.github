@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Fails when a pull request puts a package version younger than MIN_AGE_HOURS into a yarn.lock.
+"""Fails when a pull request puts a package version younger than MIN_AGE_HOURS into a lockfile.
 
-Every yarn 1 lockfile the repository tracks at <head> is compared with the same path at <base>.
-Each `name@version` that the head lockfile holds and the base one does not, dependencies of
-dependencies included, is looked up on npm, and its publish time must be at least MIN_AGE_HOURS
-old.
+Every yarn 1 lockfile the repository tracks at <head> is compared with the same path at <base>,
+and with GUARD_NPM_LOCKFILES=true every npm lockfile too. Each `name@version` that the head
+lockfile holds and the base one does not, dependencies of dependencies included, is looked up on
+npm, and its publish time must be at least MIN_AGE_HOURS old.
 
-Why the lockfile and not the manifest: yarn 1 has no publish-date cutoff. Renovate can choose a
-version that is old enough, and the `yarn upgrade` or `yarn install` it runs then locks the newest
-version inside each range, whatever its age, for the package and for everything below it.
+Why the lockfile and not the manifest: Renovate can choose a version that is old enough, and the
+package manager it runs then locks versions of its own choice for everything below it. yarn 1 has
+no publish-date cutoff and takes the newest version inside each range. npm has one, which Renovate
+sets, but Renovate drops it for a security update and when npm finds no version old enough
+(https://docs.renovatebot.com/key-concepts/minimum-release-age/).
 
 Only added versions are read. A version already on the base was checked by the pull request that
 added it, and reading every entry costs too much: one packument can weigh over 30 MB.
 
-Not read: an entry whose source is a local path, and one resolved from a host that is not the npm
-registry. The second is named in the output.
+Not read: a local path. An entry resolved from anywhere else that is not the npm registry has no
+age to read: in a yarn.lock it is named in the output, in an npm lockfile it is a finding. An npm
+lockfile that is there while GUARD_NPM_LOCKFILES is off is named in the output too.
 
 Usage: check-lockfile-age.py <base> <head>
 Exit codes: 0 clean, 1 findings, 2 the check itself could not run.
@@ -48,6 +51,10 @@ REGISTRY_WORKERS = 8
 NPM_REGISTRY = os.environ.get('GUARD_NPM_REGISTRY', 'https://registry.npmjs.org')
 REGISTRY_HOSTS = {'registry.yarnpkg.com', 'registry.npmjs.org'}
 
+READ_NPM_LOCKFILES = os.environ.get('GUARD_NPM_LOCKFILES') == 'true'
+# npm installs from npm-shrinkwrap.json when both are there.
+NPM_LOCKFILES = {'package-lock.json', 'npm-shrinkwrap.json'}
+
 SKIP_DIR = re.compile(r'(^|/)(vendor|node_modules)/')
 YARN1_HEADER = '# yarn lockfile v1'
 LOCAL_SPEC = ('file:', 'link:')
@@ -64,9 +71,13 @@ def git(*args):
     return result.stdout
 
 
+def is_npm(path):
+    return path.rsplit('/', 1)[-1] in NPM_LOCKFILES
+
+
 def lockfile_paths(ref):
     return [p for p in git('ls-tree', '-r', '-z', '--name-only', ref).decode().split('\0')
-            if p.rsplit('/', 1)[-1] == 'yarn.lock' and not SKIP_DIR.search(p)]
+            if (p.rsplit('/', 1)[-1] == 'yarn.lock' or is_npm(p)) and not SKIP_DIR.search(p)]
 
 
 def split_descriptor(descriptor):
@@ -75,12 +86,19 @@ def split_descriptor(descriptor):
     return (descriptor, '') if at < 0 else (descriptor[:at], descriptor[at + 1:])
 
 
-def entries(text):
-    """{(name, version): 'registry' | 'other:<host>'} for the entries a yarn 1 lockfile pins.
+def foreign_source(resolved):
+    """Where a tarball comes from, or None for the npm registry.
 
-    A local path is left out. An entry with no `resolved` line, which a hand or bot edit can
-    leave, counts as a registry entry."""
-    found = {}
+    An entry with no `resolved`, which a hand or bot edit can leave, installs from the registry."""
+    if not resolved:
+        return None
+    host = urllib.parse.urlsplit(resolved).hostname
+    return None if host in REGISTRY_HOSTS else host or resolved
+
+
+def yarn_entries(text):
+    """{(name, version, foreign source)} for the entries a yarn 1 lockfile pins, local paths left out."""
+    found = set()
     for block in re.split(r'\n\s*\n', text):
         lines = [line for line in block.splitlines() if line]
         if not lines:
@@ -96,24 +114,36 @@ def entries(text):
                 fields[match.group(1)] = match.group(2)
         if 'version' not in fields or spec.startswith(LOCAL_SPEC):
             continue
-        resolved = fields.get('resolved')
-        host = urllib.parse.urlsplit(resolved).hostname if resolved else None
-        if resolved is None or host in REGISTRY_HOSTS:
-            found[(name, fields['version'])] = 'registry'
-        else:
-            found[(name, fields['version'])] = f'other:{host or resolved}'
+        found.add((name, fields['version'], foreign_source(fields.get('resolved'))))
     return found
 
 
+def npm_entries(text, where):
+    """{(name, version, foreign source)} for the entries an npm lockfile pins.
+
+    `packages` is keyed by install path: '' and the paths outside node_modules are the
+    repository's own packages, and a `link` entry points at one of those."""
+    try:
+        packages = json.loads(text)['packages']
+    except (ValueError, KeyError, TypeError) as err:
+        raise CheckError(f'{where}: not an npm lockfile with a `packages` map (lockfileVersion 2 or 3)') from err
+    return {(entry.get('name') or path.rsplit('node_modules/', 1)[1], entry.get('version', ''),
+             foreign_source(entry.get('resolved')))
+            for path, entry in packages.items()
+            if 'node_modules/' in path and not entry.get('link')}
+
+
 def read_lockfile(ref, path):
-    """The entries at ref:path, an empty dict if the path is absent, or None if not yarn 1."""
+    """The entries at ref:path, an empty set if the path is absent, or None if a yarn.lock is not yarn 1."""
     result = subprocess.run(['git', 'cat-file', '-e', f'{ref}:{path}'], capture_output=True)
     if result.returncode != 0:
-        return {}
+        return set()
     text = git('show', f'{ref}:{path}').decode('utf-8')
+    if is_npm(path):
+        return npm_entries(text, f'{ref}:{path}')
     if YARN1_HEADER not in text.split('\n\n', 1)[0]:
         return None
-    return entries(text)
+    return yarn_entries(text)
 
 
 def fetch_json(url):
@@ -148,33 +178,44 @@ def publish_times(name):
             if version not in ('created', 'modified') and isinstance(stamp, str)}
 
 
-def main(argv):
-    if len(argv) != 3:
-        print('usage: check-lockfile-age.py <base> <head>', file=sys.stderr)
-        return 2
-    base_ref, head_ref = argv[1], argv[2]
+def added_entries(base_ref, head_ref):
+    """{(name, version, foreign source): the first lockfile that adds it, by whether it is npm's}"""
     added = {}
     for path in lockfile_paths(head_ref):
+        if is_npm(path) and not READ_NPM_LOCKFILES:
+            print(f'{path}: npm lockfile, not read; `npm-lockfiles: true` in the guard caller turns that on')
+            continue
         head = read_lockfile(head_ref, path)
         if head is None:
             print(f'{path}: not a yarn 1 lockfile, not read')
             continue
-        base = read_lockfile(base_ref, path) or {}
-        for key, source in head.items():
-            if key not in base:
-                added.setdefault(key, (source, path))
+        for entry in head - (read_lockfile(base_ref, path) or set()):
+            added.setdefault((*entry, is_npm(path)), path)
+    return added
 
-    for (name, version), (source, path) in sorted(added.items()):
-        if source != 'registry':
-            print(f'{path}: {name}@{version} comes from {source[len("other:"):]}, not from npm; its age is not checked')
-    to_check = {key: path for key, (source, path) in added.items() if source == 'registry'}
+
+def main(argv):
+    if len(argv) != 3:
+        print('usage: check-lockfile-age.py <base> <head>', file=sys.stderr)
+        return 2
+    added = added_entries(argv[1], argv[2])
+    failures = []
+    to_check = {}
+    for (name, version, source, npm), path in sorted(added.items(), key=lambda item: (item[1], item[0][:2])):
+        if source is None:
+            to_check.setdefault((name, version), path)
+            continue
+        line = f'{path}: {name}@{version} comes from {source}, not from npm; its age is not checked'
+        if npm:
+            failures.append(line)
+        else:
+            print(line)
     names = sorted({name for name, _ in to_check})
     with ThreadPoolExecutor(max_workers=REGISTRY_WORKERS) as pool:
         times = dict(zip(names, pool.map(publish_times, names)))
 
     now = datetime.now(timezone.utc)
     min_age = timedelta(hours=MIN_AGE_HOURS)
-    failures = []
     clears = []
     for (name, version), path in sorted(to_check.items()):
         package_times = times[name]
@@ -201,7 +242,7 @@ def main(argv):
               'job after that time passes. Where the repository calls lockfile-age-rerun.yml on a schedule, that '
               're-run happens once a day without anyone pushing. To pass sooner, lock an older version.',
               file=sys.stderr)
-    print(f'check-lockfile-age: {len(added)} added versions, {len(to_check)} read from npm, {len(failures)} findings')
+    print(f'check-lockfile-age: {len({key[:2] for key in added})} added versions, {len(to_check)} read from npm, {len(failures)} findings')
     return 1 if failures else 0
 
 

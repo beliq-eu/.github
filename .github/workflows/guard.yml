@@ -43,6 +43,12 @@ on:
           has no `No-Test: <reason>` line. Empty, the default, skips the job.
         type: string
         default: ''
+      npm-lockfiles:
+        description: >-
+          Read package-lock.json and npm-shrinkwrap.json in the lockfile-age job too, not only
+          yarn.lock. Off, the default, the job names each one it did not read.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -209,7 +215,7 @@ jobs:
         run: python3 .guard/scripts/check-new-dependencies.py HEAD^1 HEAD
 
   # On a pull request only, like `dependencies`. A repository with no yarn.lock passes with nothing
-  # to read. Nothing re-runs a failed job once its versions have aged, so a repository that needs
+  # to read, unless the caller sets `npm-lockfiles`. Nothing re-runs a failed job once its versions have aged, so a repository that needs
   # it to go green on its own also calls lockfile-age-rerun.yml on a schedule.
   lockfile-age:
     if: ${{ github.event_name == 'pull_request' }}
@@ -230,7 +236,9 @@ jobs:
           path: .guard
           persist-credentials: false
 
-      - name: Every version a yarn.lock adds is at least 72 hours old
+      - name: Every version a lockfile adds is at least 72 hours old
+        env:
+          GUARD_NPM_LOCKFILES: ${{ inputs.npm-lockfiles }}
         run: python3 .guard/scripts/check-lockfile-age.py HEAD^1 HEAD
 
   # A source change with no test needs a reason a reviewer can read. Off unless the caller names
