@@ -642,7 +642,8 @@ repo that turns this on also holds a security update until its versions are 72 h
 Only added versions are read: one packument can weigh over 30 MB, and a version on the base
 was checked by the pull request that added it. A local path is not read. A tarball from a host
 other than the npm registry has no age to read: a `yarn.lock` entry is named in the output, an
-npm lockfile entry fails the job. A registry that fails
+npm lockfile entry fails the job. An npm lockfile entry also fails when its registry tarball is not
+that package at that version, because npm installs the tarball. A registry that fails
 three times makes the job exit 2, never pass.
 
 Nothing re-runs a failed job once its versions have aged. A repo that wants the pull request to

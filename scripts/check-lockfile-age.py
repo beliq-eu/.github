@@ -16,8 +16,9 @@ Only added versions are read. A version already on the base was checked by the p
 added it, and reading every entry costs too much: one packument can weigh over 30 MB.
 
 Not read: a local path. An entry resolved from anywhere else that is not the npm registry has no
-age to read: in a yarn.lock it is named in the output, in an npm lockfile it is a finding. An npm
-lockfile that is there while GUARD_NPM_LOCKFILES is off is named in the output too.
+age to read: in a yarn.lock it is named in the output, in an npm lockfile it is a finding. So is an
+npm lockfile entry whose registry tarball is not that package at that version. An npm lockfile that
+is there while GUARD_NPM_LOCKFILES is off is named in the output too.
 
 Usage: check-lockfile-age.py <base> <head>
 Exit codes: 0 clean, 1 findings, 2 the check itself could not run.
@@ -62,6 +63,10 @@ LOCAL_SPEC = ('file:', 'link:')
 
 class CheckError(Exception):
     """The check could not run."""
+
+
+class NoPackagesMap(CheckError):
+    """The file is no npm lockfile this check reads."""
 
 
 def git(*args):
@@ -118,19 +123,33 @@ def yarn_entries(text):
     return found
 
 
+def npm_source(name, version, resolved):
+    """`resolved` when it is anything but the registry's tarball of name@version, else None.
+
+    npm installs what `resolved` names, so the age of name@version says nothing about another one."""
+    tarball = f"/{name}/-/{name.rsplit('/', 1)[-1]}-{version.split('+', 1)[0]}.tgz"
+    expected = {f'https://{host}{tarball}' for host in REGISTRY_HOSTS}
+    return None if not resolved or resolved in expected else resolved
+
+
 def npm_entries(text, where):
-    """{(name, version, foreign source)} for the entries an npm lockfile pins.
+    """{(name, version, foreign source)} for the entries an npm lockfile pins, local paths left out.
 
     `packages` is keyed by install path: '' and the paths outside node_modules are the
-    repository's own packages, and a `link` entry points at one of those."""
+    repository's own packages, and a `link` entry points at one of those. An `inBundle` entry is
+    read like any other: npm downloads one that its parent's tarball does not hold."""
     try:
         packages = json.loads(text)['packages']
     except (ValueError, KeyError, TypeError) as err:
-        raise CheckError(f'{where}: not an npm lockfile with a `packages` map (lockfileVersion 2 or 3)') from err
-    return {(entry.get('name') or path.rsplit('node_modules/', 1)[1], entry.get('version', ''),
-             foreign_source(entry.get('resolved')))
-            for path, entry in packages.items()
-            if 'node_modules/' in path and not entry.get('link')}
+        raise NoPackagesMap(f'{where}: not an npm lockfile with a `packages` map (lockfileVersion 2 or 3)') from err
+    found = set()
+    for path, entry in packages.items():
+        resolved = entry.get('resolved')
+        if 'node_modules/' not in path or entry.get('link') or (resolved or '').startswith('file:'):
+            continue
+        name, version = entry.get('name') or path.rsplit('node_modules/', 1)[1], entry.get('version', '')
+        found.add((name, version, npm_source(name, version, resolved)))
+    return found
 
 
 def read_lockfile(ref, path):
@@ -185,11 +204,17 @@ def added_entries(base_ref, head_ref):
         if is_npm(path) and not READ_NPM_LOCKFILES:
             print(f'{path}: npm lockfile, not read; `npm-lockfiles: true` in the guard caller turns that on')
             continue
+        if is_npm(path) and not git('diff', '--name-only', base_ref, head_ref, '--', f':(top,literal){path}'):
+            continue
         head = read_lockfile(head_ref, path)
         if head is None:
             print(f'{path}: not a yarn 1 lockfile, not read')
             continue
-        for entry in head - (read_lockfile(base_ref, path) or set()):
+        try:
+            base = read_lockfile(base_ref, path) or set()
+        except NoPackagesMap:
+            base = set()  # the pull request that repairs or upgrades the file: every entry is new
+        for entry in head - base:
             added.setdefault((*entry, is_npm(path)), path)
     return added
 
@@ -205,11 +230,14 @@ def main(argv):
         if source is None:
             to_check.setdefault((name, version), path)
             continue
-        line = f'{path}: {name}@{version} comes from {source}, not from npm; its age is not checked'
-        if npm:
-            failures.append(line)
-        else:
+        host = foreign_source(source) if npm else source
+        line = f'{path}: {name}@{version} comes from {host}, not from npm; its age is not checked'
+        if not npm:
             print(line)
+        elif host is None:
+            failures.append(f'{path}: {name}@{version} installs {source}, which is not its tarball on npm')
+        else:
+            failures.append(line)
     names = sorted({name for name, _ in to_check})
     with ThreadPoolExecutor(max_workers=REGISTRY_WORKERS) as pool:
         times = dict(zip(names, pool.map(publish_times, names)))

@@ -328,6 +328,53 @@ class LockfileAgeCheck(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('forked@1.0.0 comes from tarballs.example.invalid', err)
 
+    def test_an_npm_entry_that_installs_another_package_s_tarball_fails(self):
+        for resolved in ('https://registry.npmjs.org/evil/-/evil-9.0.0.tgz', 'https://registry.npmjs.org/kept/-/kept-9.0.0.tgz',
+                         'http://registry.npmjs.org/kept/-/kept-1.0.0.tgz'):
+            with self.subTest(resolved=resolved):
+                code, _, err = self.run_npm_check({'node_modules/kept': npm_entry('kept', '1.0.0')},
+                                                  {'node_modules/kept': npm_entry('kept', '1.0.0', resolved=resolved)})
+                self.assertEqual(code, 1)
+                self.assertIn(f'kept@1.0.0 installs {resolved}, which is not its tarball on npm', err)
+
+    def test_a_git_dependency_that_moves_to_another_commit_fails(self):
+        source = 'git+ssh://git@git.example.invalid/a/x.git#'
+        code, _, err = self.run_npm_check({'node_modules/x': npm_entry('x', '1.0.0', resolved=f'{source}aaa')},
+                                          {'node_modules/x': npm_entry('x', '1.0.0', resolved=f'{source}bbb')})
+        self.assertEqual(code, 1)
+        self.assertIn('x@1.0.0 comes from git.example.invalid, not from npm', err)
+
+    def test_a_local_tarball_in_an_npm_lockfile_is_not_read(self):
+        code, out, err = self.run_npm_check(
+            {}, {'node_modules/x': npm_entry('x', '1.0.0', resolved='file:local/x-1.0.0.tgz')})
+        self.assertEqual(code, 0, err)
+        self.assertIn('0 added versions', out)
+
+    def test_an_entry_that_says_it_is_bundled_is_read_too(self):
+        self.registry.npm('helper', **{'1_0_0': 1})
+        code, _, err = self.run_npm_check(
+            {}, {'node_modules/parent/node_modules/helper': {'version': '1.0.0', 'inBundle': True}})
+        self.assertEqual(code, 1)
+        self.assertIn('helper@1.0.0 was published', err)
+
+    def test_an_npm_lockfile_the_base_could_not_read_is_read_whole(self):
+        self.registry.npm('old', **{'1_0_0': 900})
+        self.registry.npm('young', **{'1_0_0': 1})
+        for base in ('{"lockfileVersion": 1, "dependencies": {}}', '<<<<<<< HEAD'):
+            for name, want in (('old', 0), ('young', 1)):
+                with self.subTest(base=base, name=name):
+                    code, _, err = self.run_check(
+                        {'package-lock.json': base},
+                        {'package-lock.json': npm_lockfile({f'node_modules/{name}': npm_entry(name, '1.0.0')})},
+                        extra_env={'GUARD_NPM_LOCKFILES': 'true'})
+                    self.assertEqual(code, want, err)
+
+    def test_an_unreadable_npm_lockfile_the_pull_request_leaves_alone_does_not_fail_it(self):
+        old = {'examples/package-lock.json': '{"lockfileVersion": 1}'}
+        code, _, err = self.run_check({'README.md': 'a', **old}, {'README.md': 'b', **old},
+                                      extra_env={'GUARD_NPM_LOCKFILES': 'true'})
+        self.assertEqual(code, 0, err)
+
     def test_the_repository_s_own_packages_in_an_npm_lockfile_are_not_read(self):
         code, out, err = self.run_npm_check({}, {
             'packages/web': {'name': 'web', 'version': '0.1.0'},
