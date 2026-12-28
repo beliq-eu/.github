@@ -473,7 +473,7 @@ Six jobs:
 - `dependencies`: on a pull request only, the new-dependency check below. On any other
   event it is skipped, which a required check counts as passed.
 - `lockfile-age`: on a pull request only, the lockfile age check below. Otherwise it is
-  skipped.
+  skipped. It reads npm lockfiles only where the caller sets `npm-lockfiles: true`.
 - `no-test`: on a pull request by a person, in a repository that sets `source-paths`, the
   check on source changes without a test below. Otherwise it is skipped.
 
@@ -632,9 +632,18 @@ everything below it, because yarn 1 has no publish-date cutoff. On 2026-11-23 a 
 that Renovate had aged to 6.46.1 locked 6.48.0, a day old, and a dependency of knip that the
 pull request did not name moved with it.
 
+npm lockfiles (`package-lock.json` and `npm-shrinkwrap.json`, lockfile version 2 or 3) are read
+only where the caller sets `npm-lockfiles: true`; elsewhere the job names each one it did not
+read. npm does have a publish-date cutoff, and Renovate sets it. But a security update skips
+Renovate's release age, and Renovate retries without the cutoff when the existing lockfile
+already holds a version younger than it ([Renovate's documentation](https://docs.renovatebot.com/key-concepts/minimum-release-age/)). A
+repo that turns this on also holds a security update until its versions are 72 hours old.
+
 Only added versions are read: one packument can weigh over 30 MB, and a version on the base
-was checked by the pull request that added it. A local path is not read. A tarball from a host
-other than the npm registry is named in the output and not checked. A registry that fails
+was checked by the pull request that added it. A local path in a `yarn.lock` is not read. A tarball from a host
+other than the npm registry has no age to read: a `yarn.lock` entry is named in the output, an
+npm lockfile entry fails the job, a local tarball included. An npm lockfile entry also fails when its registry tarball is not
+that package at that version, because npm installs the tarball. A registry that fails
 three times makes the job exit 2, never pass.
 
 Nothing re-runs a failed job once its versions have aged. A repo that wants the pull request to
@@ -644,7 +653,7 @@ go green on its own, so that auto-merge goes ahead, calls
 each open pull request when that job failed. It needs only the run's own token, with
 `actions: write`. A pull request can wait up to a day longer than 72 hours that way; a push or
 a manual re-run is sooner. Locally: `python3 scripts/check-lockfile-age.py <base> <head>` in a
-repo, and `python3 scripts/check-lockfile-age.test.py` and
+repo (`GUARD_NPM_LOCKFILES=true` before it for npm lockfiles), and `python3 scripts/check-lockfile-age.test.py` and
 `python3 scripts/rerun-lockfile-age.test.py` here (`GUARD_LIVE_REGISTRIES=1` adds one case
 against the real npm).
 

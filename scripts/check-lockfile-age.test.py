@@ -53,6 +53,17 @@ def lockfile(*blocks):
     return HEADER + '\n'.join(blocks)
 
 
+def npm_entry(name, version, resolved=None):
+    """One `packages` entry of an npm lockfile."""
+    base = name.rsplit('/', 1)[-1]
+    return {'version': version, 'integrity': 'sha512-AAAA==',
+            'resolved': resolved or f'https://registry.npmjs.org/{name}/-/{base}-{version}.tgz'}
+
+
+def npm_lockfile(packages):
+    return json.dumps({'name': 'app', 'lockfileVersion': 3, 'packages': {'': {'name': 'app'}, **packages}})
+
+
 class FakeRegistry:
     """Answers GET requests from a path -> (status, JSON body) table and records each path."""
 
@@ -129,8 +140,8 @@ class LockfileAgeCheck(unittest.TestCase):
                                 capture_output=True, text=True, timeout=120)
         return result.returncode, result.stdout, result.stderr
 
-    def test_a_repo_without_a_yarn_lock_passes_and_reads_nothing(self):
-        code, out, err = self.run_check({'README.md': 'a'}, {'README.md': 'b', 'package-lock.json': '{}'})
+    def test_a_repo_without_a_lockfile_passes_and_reads_nothing(self):
+        code, out, err = self.run_check({'README.md': 'a'}, {'README.md': 'b'})
         self.assertEqual(code, 0, err)
         self.assertIn('0 added versions, 0 read from npm, 0 findings', out)
         self.assertEqual(self.registry.requested, [])
@@ -250,6 +261,143 @@ class LockfileAgeCheck(unittest.TestCase):
         code, out, err = self.run_check({'README.md': 'a'}, {'yarn.lock': berry})
         self.assertEqual(code, 0, err)
         self.assertIn('yarn.lock: not a yarn 1 lockfile, not read', out)
+
+    def run_npm_check(self, base, head, name='package-lock.json', enabled='true'):
+        return self.run_check({name: npm_lockfile(base)}, {name: npm_lockfile(head)},
+                              extra_env={'GUARD_NPM_LOCKFILES': enabled})
+
+    def test_a_young_transitive_version_in_an_npm_lockfile_fails(self):
+        self.registry.npm('renovate', **{'1_0_0': 900})
+        self.registry.npm('gaxios', **{'8_3_1': 900, '8_3_2': 57})
+        code, out, err = self.run_npm_check(
+            {'node_modules/renovate': npm_entry('renovate', '1.0.0'), 'node_modules/gaxios': npm_entry('gaxios', '8.3.1')},
+            {'node_modules/renovate': npm_entry('renovate', '1.0.0'), 'node_modules/gaxios': npm_entry('gaxios', '8.3.2')})
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r'package-lock\.json: gaxios@8\.3\.2 was published .* 57 hours ago')
+        self.assertIn('Every version is 72 hours old at', err)
+        self.assertIn('1 added versions, 1 read from npm, 1 findings', out)
+        self.assertEqual(self.registry.requested, ['/gaxios'])
+
+    def test_an_old_enough_npm_bump_passes(self):
+        self.registry.npm('gaxios', **{'8_3_1': 900, '8_3_2': 73})
+        code, out, err = self.run_npm_check({'node_modules/gaxios': npm_entry('gaxios', '8.3.1')},
+                                            {'node_modules/gaxios': npm_entry('gaxios', '8.3.2')})
+        self.assertEqual(code, 0, err)
+        self.assertIn('1 added versions, 1 read from npm, 0 findings', out)
+
+    def test_an_npm_lockfile_is_named_and_not_read_while_the_input_is_off(self):
+        self.registry.npm('gaxios', **{'8_3_2': 1})
+        code, out, err = self.run_npm_check({}, {'node_modules/gaxios': npm_entry('gaxios', '8.3.2')}, enabled='false')
+        self.assertEqual(code, 0, err)
+        self.assertIn('package-lock.json: npm lockfile, not read', out)
+        self.assertIn('0 added versions', out)
+        self.assertEqual(self.registry.requested, [])
+
+    def test_an_npm_alias_entry_is_read_as_the_package_it_installs(self):
+        self.registry.npm('string-width', **{'4_2_3': 5})
+        code, _, err = self.run_npm_check(
+            {}, {'node_modules/string-width-cjs': {'name': 'string-width', **npm_entry('string-width', '4.2.3')}})
+        self.assertEqual(code, 1)
+        self.assertIn('package-lock.json: string-width@4.2.3 was published', err)
+        self.assertEqual(self.registry.requested, ['/string-width'])
+
+    def test_a_nested_npm_entry_is_read_by_its_innermost_name(self):
+        self.registry.npm('@scope/inner', **{'2_0_0': 5})
+        code, _, err = self.run_npm_check(
+            {}, {'node_modules/outer/node_modules/@scope/inner': npm_entry('@scope/inner', '2.0.0')})
+        self.assertEqual(code, 1)
+        self.assertIn('package-lock.json: @scope/inner@2.0.0 was published', err)
+        self.assertEqual(self.registry.requested, ['/@scope%2Finner'])
+
+    def test_an_npm_entry_from_another_host_fails_without_the_wait_hint(self):
+        self.registry.npm('young', **{'1_0_0': 1})
+        code, _, err = self.run_npm_check({}, {
+            'node_modules/forked': npm_entry('forked', '1.0.0', resolved='https://tarballs.example.invalid/forked-1.0.0.tgz'),
+            'node_modules/gitdep': npm_entry('gitdep', '1.0.0', resolved='git+ssh://git@git.example.invalid/a/b.git#0123abcd'),
+            'node_modules/young': npm_entry('young', '1.0.0')})
+        self.assertEqual(code, 1)
+        self.assertIn('forked@1.0.0 comes from tarballs.example.invalid, not from npm', err)
+        self.assertIn('gitdep@1.0.0 comes from git.example.invalid, not from npm', err)
+        self.assertNotIn('A re-run of this job after that time passes', err)
+        self.assertEqual(self.registry.requested, ['/young'])
+
+    def test_a_version_the_base_holds_fails_once_it_comes_from_another_host(self):
+        code, _, err = self.run_npm_check(
+            {'node_modules/forked': npm_entry('forked', '1.0.0')},
+            {'node_modules/forked': npm_entry('forked', '1.0.0', resolved='https://tarballs.example.invalid/forked-1.0.0.tgz')})
+        self.assertEqual(code, 1)
+        self.assertIn('forked@1.0.0 comes from tarballs.example.invalid', err)
+
+    def test_an_npm_entry_that_installs_another_package_s_tarball_fails(self):
+        for resolved in ('https://registry.npmjs.org/evil/-/evil-9.0.0.tgz', 'https://registry.npmjs.org/kept/-/kept-9.0.0.tgz',
+                         'http://registry.npmjs.org/kept/-/kept-1.0.0.tgz'):
+            with self.subTest(resolved=resolved):
+                code, _, err = self.run_npm_check({'node_modules/kept': npm_entry('kept', '1.0.0')},
+                                                  {'node_modules/kept': npm_entry('kept', '1.0.0', resolved=resolved)})
+                self.assertEqual(code, 1)
+                self.assertIn(f'kept@1.0.0 installs {resolved}, which is not its tarball on npm', err)
+
+    def test_a_git_dependency_that_moves_to_another_commit_fails(self):
+        source = 'git+ssh://git@git.example.invalid/a/x.git#'
+        code, _, err = self.run_npm_check({'node_modules/x': npm_entry('x', '1.0.0', resolved=f'{source}aaa')},
+                                          {'node_modules/x': npm_entry('x', '1.0.0', resolved=f'{source}bbb')})
+        self.assertEqual(code, 1)
+        self.assertIn('x@1.0.0 comes from git.example.invalid, not from npm', err)
+
+    def test_a_local_tarball_in_an_npm_lockfile_fails(self):
+        code, _, err = self.run_npm_check(
+            {}, {'node_modules/x': npm_entry('x', '1.0.0', resolved='file:local/x-1.0.0.tgz')})
+        self.assertEqual(code, 1)
+        self.assertIn('x@1.0.0 comes from file:local/x-1.0.0.tgz, not from npm', err)
+
+    def test_an_entry_that_says_it_is_bundled_is_read_too(self):
+        self.registry.npm('helper', **{'1_0_0': 1})
+        code, _, err = self.run_npm_check(
+            {}, {'node_modules/parent/node_modules/helper': {'version': '1.0.0', 'inBundle': True}})
+        self.assertEqual(code, 1)
+        self.assertIn('helper@1.0.0 was published', err)
+
+    def test_an_npm_lockfile_the_base_could_not_read_is_read_whole(self):
+        self.registry.npm('old', **{'1_0_0': 900})
+        self.registry.npm('young', **{'1_0_0': 1})
+        for base in ('{"lockfileVersion": 1, "dependencies": {}}', '<<<<<<< HEAD'):
+            for name, want in (('old', 0), ('young', 1)):
+                with self.subTest(base=base, name=name):
+                    code, _, err = self.run_check(
+                        {'package-lock.json': base},
+                        {'package-lock.json': npm_lockfile({f'node_modules/{name}': npm_entry(name, '1.0.0')})},
+                        extra_env={'GUARD_NPM_LOCKFILES': 'true'})
+                    self.assertEqual(code, want, err)
+
+    def test_an_unreadable_npm_lockfile_the_pull_request_leaves_alone_does_not_fail_it(self):
+        old = {'examples/package-lock.json': '{"lockfileVersion": 1}'}
+        code, _, err = self.run_check({'README.md': 'a', **old}, {'README.md': 'b', **old},
+                                      extra_env={'GUARD_NPM_LOCKFILES': 'true'})
+        self.assertEqual(code, 0, err)
+
+    def test_the_repository_s_own_packages_in_an_npm_lockfile_are_not_read(self):
+        code, out, err = self.run_npm_check({}, {
+            'packages/web': {'name': 'web', 'version': '0.1.0'},
+            'node_modules/web': {'resolved': 'packages/web', 'link': True}})
+        self.assertEqual(code, 0, err)
+        self.assertIn('0 added versions', out)
+        self.assertEqual(self.registry.requested, [])
+
+    def test_a_shrinkwrap_is_read_like_a_package_lock(self):
+        self.registry.npm('gaxios', **{'8_3_2': 1})
+        code, _, err = self.run_npm_check({}, {'node_modules/gaxios': npm_entry('gaxios', '8.3.2')},
+                                          name='npm-shrinkwrap.json')
+        self.assertEqual(code, 1)
+        self.assertIn('npm-shrinkwrap.json: gaxios@8.3.2 was published', err)
+
+    def test_an_npm_lockfile_without_a_packages_map_is_exit_2_never_a_pass(self):
+        for text in ('{"lockfileVersion": 1, "dependencies": {"gaxios": {"version": "8.3.2"}}}', '<<<<<<< HEAD', '[]'):
+            with self.subTest(text=text):
+                code, _, err = self.run_check({'README.md': 'a'}, {'package-lock.json': text},
+                                              extra_env={'GUARD_NPM_LOCKFILES': 'true'})
+                self.assertEqual(code, 2)
+                self.assertIn('HEAD:package-lock.json: not an npm lockfile', err)
+                self.assertNotIn('Traceback', err)
 
     def test_a_package_npm_does_not_know_fails(self):
         code, _, err = self.run_check({'yarn.lock': lockfile()}, {'yarn.lock': lockfile(block('ghost@^1', '1.0.0'))})
