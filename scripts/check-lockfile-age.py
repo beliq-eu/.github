@@ -9,16 +9,18 @@ npm, and its publish time must be at least MIN_AGE_HOURS old.
 Why the lockfile and not the manifest: Renovate can choose a version that is old enough, and the
 package manager it runs then locks versions of its own choice for everything below it. yarn 1 has
 no publish-date cutoff and takes the newest version inside each range. npm has one, which Renovate
-sets, but Renovate drops it for a security update and when npm finds no version old enough
+sets, but a security update skips that age, and Renovate retries without the cutoff when the
+existing lockfile already holds a younger version
 (https://docs.renovatebot.com/key-concepts/minimum-release-age/).
 
 Only added versions are read. A version already on the base was checked by the pull request that
 added it, and reading every entry costs too much: one packument can weigh over 30 MB.
 
-Not read: a local path. An entry resolved from anywhere else that is not the npm registry has no
-age to read: in a yarn.lock it is named in the output, in an npm lockfile it is a finding. So is an
-npm lockfile entry whose registry tarball is not that package at that version. An npm lockfile that
-is there while GUARD_NPM_LOCKFILES is off is named in the output too.
+Not read: a local path in a yarn.lock, and the repository's own packages in an npm lockfile. An entry
+from anywhere else that is not the npm registry has no age to read: in a yarn.lock it is named in the
+output, in an npm lockfile it is a finding, a local tarball included. So is an npm lockfile entry whose
+registry tarball is not that package at that version. An npm lockfile that is there while
+GUARD_NPM_LOCKFILES is off is named in the output too.
 
 Usage: check-lockfile-age.py <base> <head>
 Exit codes: 0 clean, 1 findings, 2 the check itself could not run.
@@ -133,7 +135,7 @@ def npm_source(name, version, resolved):
 
 
 def npm_entries(text, where):
-    """{(name, version, foreign source)} for the entries an npm lockfile pins, local paths left out.
+    """{(name, version, foreign source)} for the entries an npm lockfile pins.
 
     `packages` is keyed by install path: '' and the paths outside node_modules are the
     repository's own packages, and a `link` entry points at one of those. An `inBundle` entry is
@@ -144,11 +146,10 @@ def npm_entries(text, where):
         raise NoPackagesMap(f'{where}: not an npm lockfile with a `packages` map (lockfileVersion 2 or 3)') from err
     found = set()
     for path, entry in packages.items():
-        resolved = entry.get('resolved')
-        if 'node_modules/' not in path or entry.get('link') or (resolved or '').startswith('file:'):
+        if 'node_modules/' not in path or entry.get('link'):
             continue
         name, version = entry.get('name') or path.rsplit('node_modules/', 1)[1], entry.get('version', '')
-        found.add((name, version, npm_source(name, version, resolved)))
+        found.add((name, version, npm_source(name, version, entry.get('resolved'))))
     return found
 
 

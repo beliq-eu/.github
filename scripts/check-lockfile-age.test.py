@@ -344,11 +344,11 @@ class LockfileAgeCheck(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('x@1.0.0 comes from git.example.invalid, not from npm', err)
 
-    def test_a_local_tarball_in_an_npm_lockfile_is_not_read(self):
-        code, out, err = self.run_npm_check(
+    def test_a_local_tarball_in_an_npm_lockfile_fails(self):
+        code, _, err = self.run_npm_check(
             {}, {'node_modules/x': npm_entry('x', '1.0.0', resolved='file:local/x-1.0.0.tgz')})
-        self.assertEqual(code, 0, err)
-        self.assertIn('0 added versions', out)
+        self.assertEqual(code, 1)
+        self.assertIn('x@1.0.0 comes from file:local/x-1.0.0.tgz, not from npm', err)
 
     def test_an_entry_that_says_it_is_bundled_is_read_too(self):
         self.registry.npm('helper', **{'1_0_0': 1})

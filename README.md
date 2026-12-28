@@ -634,15 +634,15 @@ pull request did not name moved with it.
 
 npm lockfiles (`package-lock.json` and `npm-shrinkwrap.json`, lockfile version 2 or 3) are read
 only where the caller sets `npm-lockfiles: true`; elsewhere the job names each one it did not
-read. npm does have a publish-date cutoff, and Renovate sets it. But Renovate drops it for a
-security update, and also when npm finds no version that is old enough
-([Renovate's documentation](https://docs.renovatebot.com/key-concepts/minimum-release-age/)). A
+read. npm does have a publish-date cutoff, and Renovate sets it. But a security update skips
+Renovate's release age, and Renovate retries without the cutoff when the existing lockfile
+already holds a version younger than it ([Renovate's documentation](https://docs.renovatebot.com/key-concepts/minimum-release-age/)). A
 repo that turns this on also holds a security update until its versions are 72 hours old.
 
 Only added versions are read: one packument can weigh over 30 MB, and a version on the base
-was checked by the pull request that added it. A local path is not read. A tarball from a host
+was checked by the pull request that added it. A local path in a `yarn.lock` is not read. A tarball from a host
 other than the npm registry has no age to read: a `yarn.lock` entry is named in the output, an
-npm lockfile entry fails the job. An npm lockfile entry also fails when its registry tarball is not
+npm lockfile entry fails the job, a local tarball included. An npm lockfile entry also fails when its registry tarball is not
 that package at that version, because npm installs the tarball. A registry that fails
 three times makes the job exit 2, never pass.
 
