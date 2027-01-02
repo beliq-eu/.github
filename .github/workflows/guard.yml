@@ -5,7 +5,7 @@ name: Guard
 #   guard:
 #     uses: beliq-eu/.github/.github/workflows/guard.yml@<commit> # main
 #
-# Pin the commit. Each job checks this repo out at job.workflow_sha, the commit the caller
+# Pin the commit. Each job that runs a check checks this repo out at job.workflow_sha, the commit the caller
 # pinned, and runs the scripts and config found there, so a caller's checks stay fixed until
 # Renovate moves the pin with a digest PR.
 #
@@ -54,14 +54,18 @@ permissions:
   contents: read
 
 jobs:
+  # Four checks in one job: the content checks, the workflow lint, the secret scan and the new
+  # dependencies. A runner bills every started minute, and each of them alone takes about ten
+  # seconds. Every step runs whatever the ones before it said, so one run shows every failure.
   content:
     runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
-      # The test merge commit and its first parent, the base the cap exceptions are read against.
+      # The whole history, for the secret scan. On a pull request HEAD is the test merge commit
+      # and HEAD^1 the base that the cap exceptions and the new dependencies are compared with.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       # Into a directory git does not track, so the checks do not read themselves as part of
@@ -78,7 +82,7 @@ jobs:
           node-version: '26'
 
       - name: No internal file, local path or private link
-        if: ${{ inputs.public-scrub }}
+        if: ${{ !cancelled() && inputs.public-scrub }}
         run: node .guard/scripts/check-public-scrub.mjs .
 
       - name: No hidden bidi, zero-width or tag character
@@ -101,25 +105,18 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 .guard/scripts/check-caps.py exceptions HEAD^1 HEAD
 
-  workflows:
-    runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .guard
-          persist-credentials: false
+      # Only a pull request has a body to name a dependency in and a base to compare with.
+      - name: Every new direct dependency exists, is old enough and has a reason
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .guard/scripts/check-new-dependencies.py HEAD^1 HEAD
 
       # zizmor's GitHub release carries no checksum file, so it comes from PyPI with every
       # hash pinned; Renovate moves the version and rewrites the hashes.
       - name: Install zizmor
         id: install-zizmor
+        if: ${{ !cancelled() }}
         run: |
           python3 -m venv "$RUNNER_TEMP/zizmor"
           "$RUNNER_TEMP/zizmor/bin/pip" install --quiet --no-deps --require-hashes \
@@ -135,6 +132,7 @@ jobs:
       # 120 s, so the step is done within about 7 minutes.
       - name: Install actionlint
         id: install-actionlint
+        if: ${{ !cancelled() }}
         run: |
           curl -fsSL --retry 8 --retry-max-time 300 --retry-connrefused \
             --connect-timeout 10 --max-time 120 \
@@ -159,19 +157,12 @@ jobs:
         if: ${{ !cancelled() && steps.install-actionlint.outcome == 'success' }}
         run: '"$RUNNER_TEMP/actionlint" -color'
 
-  secrets:
-    runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
       # The checksum is upstream's own, from gitleaks_8.30.1_checksums.txt in the same release.
       # Nothing bumps it automatically: a bump is a hand edit that moves the hash with the
       # version. It retries as the actionlint install does, for the same reason.
       - name: Install gitleaks
+        id: install-gitleaks
+        if: ${{ !cancelled() }}
         run: |
           curl -fsSL --retry 8 --retry-max-time 300 --retry-connrefused \
             --connect-timeout 10 --max-time 120 \
@@ -186,37 +177,38 @@ jobs:
       # .gitleaks.toml and .gitleaksignore are read from its root. --redact keeps the match
       # out of the log, which is public.
       - name: No credential anywhere in the history
+        if: ${{ !cancelled() && steps.install-gitleaks.outcome == 'success' }}
         run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="--full-history HEAD" .'
 
-  # Only a pull request has a body to name a dependency in and a base to compare with. On any
-  # other event the job is skipped, which a required check counts as passed.
-  dependencies:
-    if: ${{ github.event_name == 'pull_request' }}
-    runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
+  # Three names and no check. The rulesets of the calling repositories require them, from when
+  # each was a job of its own. What they checked now runs in `content`, which the same rulesets
+  # require. The condition is never true, so each is skipped: a skipped job bills nothing, and a
+  # required check counts it as passed. actionlint refuses a bare `if: false`.
+  workflows:
+    if: ${{ github.event_name == 'never' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # The test merge commit and its first parent, the base it is compared with.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
+      - run: exit 1
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .guard
-          persist-credentials: false
+  secrets:
+    if: ${{ github.event_name == 'never' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: exit 1
 
-      # The body comes from the event, so a re-run reads it as it was when the run started.
-      - name: Every new direct dependency exists, is old enough and has a reason
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: python3 .guard/scripts/check-new-dependencies.py HEAD^1 HEAD
+  dependencies:
+    if: ${{ github.event_name == 'never' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: exit 1
 
-  # On a pull request only, like `dependencies`. A repository with no yarn.lock passes with nothing
-  # to read, unless the caller sets `npm-lockfiles`. Nothing re-runs a failed job once its versions have aged, so a repository that needs
-  # it to go green on its own also calls lockfile-age-rerun.yml on a schedule.
+  # On a pull request only, because there is no base to compare with otherwise. A repository with
+  # no yarn.lock passes with nothing to read, unless the caller sets `npm-lockfiles`. Nothing
+  # re-runs a failed job once its versions have aged, so a repository that needs it to go green
+  # on its own also calls lockfile-age-rerun.yml on a schedule, which finds this job by its name.
   lockfile-age:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
