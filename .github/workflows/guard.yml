@@ -61,6 +61,13 @@ jobs:
     runs-on: ${{ inputs.ubicloud && 'ubicloud-standard-2' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
+      # Before the checkout, because this action runs `yarn --version` in the workspace, and yarn 1
+      # executes the file that a .yarnrc there names. That code could switch off every check below.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
       # The whole history, for the secret scan. On a pull request HEAD is the test merge commit
       # and HEAD^1 the base that the cap exceptions and the new dependencies are compared with.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,10 +83,6 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .guard
           persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26'
 
       - name: No internal file, local path or private link
         if: ${{ !cancelled() && inputs.public-scrub }}
