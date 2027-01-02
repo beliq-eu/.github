@@ -105,20 +105,24 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 .guard/scripts/check-caps.py exceptions HEAD^1 HEAD
 
-      # Only a pull request has a body to name a dependency in and a base to compare with.
+      # Only a pull request has a body to name a dependency in and a base to compare with. The
+      # limit keeps a registry that does not answer from using up the job's time before the
+      # steps below have run.
       - name: Every new direct dependency exists, is old enough and has a reason
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        timeout-minutes: 5
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 .guard/scripts/check-new-dependencies.py HEAD^1 HEAD
 
       # zizmor's GitHub release carries no checksum file, so it comes from PyPI with every
-      # hash pinned; Renovate moves the version and rewrites the hashes.
+      # hash pinned; Renovate moves the version and rewrites the hashes. -I keeps a venv.py in the
+      # checked tree from being run in place of Python's own module.
       - name: Install zizmor
         id: install-zizmor
         if: ${{ !cancelled() }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/zizmor"
+          python3 -I -m venv "$RUNNER_TEMP/zizmor"
           "$RUNNER_TEMP/zizmor/bin/pip" install --quiet --no-deps --require-hashes \
             -r .guard/.github/guard-requirements.txt
           echo "$RUNNER_TEMP/zizmor/bin" >> "$GITHUB_PATH"

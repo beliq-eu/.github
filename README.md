@@ -115,8 +115,8 @@ Not covered, by design or by limit:
   updates get no age check.** Renovate cannot age them, so the presets exempt them and add a
   warning to the PR body.
 - **A dependency added by hand** (`yarn add`, `npm install <pkg>`) is not a Renovate update
-  and is not delayed. The guard's `content` job checks it instead, see
-  [New dependencies](#new-dependencies). That job reads package manifests, so it does not
+  and is not delayed. The guard's new-dependency check reads it instead, see
+  [New dependencies](#new-dependencies). That check reads package manifests, so it does not
   see an action added by hand.
 - **For GitHub Actions** the list is longer: see
   [What the Renovate rules do not cover](#what-the-renovate-rules-do-not-cover).
@@ -339,7 +339,7 @@ A `uses:` with no 40-character SHA fails rule 1. A `runs.using` of `node20` fail
 
 - **The first pin of a newly added action is not aged.** An action added by hand as
   `actions/cache@v6` gets a `pinDigest` update, which pins the commit the tag points at on
-  that day. The guard's `content` job reads package manifests and does not see a
+  that day. The guard's new-dependency check reads package manifests and does not see a
   `uses:` line.
 - **A version in a `with:` input is not aged.** `node-version`, `python-version` and
   `astral-sh/setup-uv`'s `version:` are dependencies of another type (`uses-with`), and the
@@ -442,8 +442,8 @@ so a pull request fails before it merges:
     uses: beliq-eu/.github/.github/workflows/guard.yml@<commit> # main
 ```
 
-Pin it to a commit, as rule 1 above asks of every `uses:`. Each job checks this repo out at
-`job.workflow_sha`, the commit the caller pinned, and runs the scripts and config found
+Pin it to a commit, as rule 1 above asks of every `uses:`. Each job that runs a check
+checks this repo out at `job.workflow_sha`, the commit the caller pinned, and runs the scripts and config found
 there, so a repo's checks stay fixed until a Renovate digest PR moves the pin. Renovate
 reads the `# main` comment as the branch the digest follows, and `automerge.json` merges the
 digest PR once CI passes, so a change here reaches every repo within one Renovate run.
