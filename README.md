@@ -115,8 +115,8 @@ Not covered, by design or by limit:
   updates get no age check.** Renovate cannot age them, so the presets exempt them and add a
   warning to the PR body.
 - **A dependency added by hand** (`yarn add`, `npm install <pkg>`) is not a Renovate update
-  and is not delayed. The guard's `dependencies` job checks it instead, see
-  [New dependencies](#new-dependencies). That job reads package manifests, so it does not
+  and is not delayed. The guard's new-dependency check reads it instead, see
+  [New dependencies](#new-dependencies). That check reads package manifests, so it does not
   see an action added by hand.
 - **For GitHub Actions** the list is longer: see
   [What the Renovate rules do not cover](#what-the-renovate-rules-do-not-cover).
@@ -339,7 +339,7 @@ A `uses:` with no 40-character SHA fails rule 1. A `runs.using` of `node20` fail
 
 - **The first pin of a newly added action is not aged.** An action added by hand as
   `actions/cache@v6` gets a `pinDigest` update, which pins the commit the tag points at on
-  that day. The guard's `dependencies` job reads package manifests and does not see a
+  that day. The guard's new-dependency check reads package manifests and does not see a
   `uses:` line.
 - **A version in a `with:` input is not aged.** `node-version`, `python-version` and
   `astral-sh/setup-uv`'s `version:` are dependencies of another type (`uses-with`), and the
@@ -442,8 +442,8 @@ so a pull request fails before it merges:
     uses: beliq-eu/.github/.github/workflows/guard.yml@<commit> # main
 ```
 
-Pin it to a commit, as rule 1 above asks of every `uses:`. Each job checks this repo out at
-`job.workflow_sha`, the commit the caller pinned, and runs the scripts and config found
+Pin it to a commit, as rule 1 above asks of every `uses:`. Each job that runs a check
+checks this repo out at `job.workflow_sha`, the commit the caller pinned, and runs the scripts and config found
 there, so a repo's checks stay fixed until a Renovate digest PR moves the pin. Renovate
 reads the `# main` comment as the branch the digest follows, and `automerge.json` merges the
 digest PR once CI passes, so a change here reaches every repo within one Renovate run.
@@ -457,25 +457,32 @@ appear in a public repository; the other checks run either way. A repository tur
 `no-test` job on by naming its source directories and files, for example
 `with: source-paths: src/ index.js`.
 
-Six jobs:
+Three jobs do the work:
 
-- `content`: the public scrub, the hidden-character check, the session-path check and the
-  cap check, all below.
-- `workflows`: zizmor at `high` and actionlint over the repo's `.github`. zizmor gets the
-  job's token, so its online audits run too, among them the check that a pinned commit
-  belongs to the action's own repository. The `medium` findings are `artipacked`, a checkout
-  that keeps its token, and some workflows push with exactly that token, so each needs its
-  own decision before the floor can drop. actionlint runs the shellcheck the runner image
-  ships on every `run:` script.
-- `secrets`: gitleaks over every commit reachable from the one under test, with `--redact`,
-  because a public repo's CI log is public. A repo's own `.gitleaks.toml` and
-  `.gitleaksignore` apply.
-- `dependencies`: on a pull request only, the new-dependency check below. On any other
-  event it is skipped, which a required check counts as passed.
+- `content`: four groups of checks in one job, because a runner bills every started minute and
+  each group alone takes about ten seconds. Every step runs whatever the ones before it said,
+  so one run shows every failure.
+  - The public scrub, the hidden-character check, the session-path check and the cap check,
+    all below.
+  - On a pull request, the new-dependency check below.
+  - zizmor at `high` and actionlint over the repo's `.github`. zizmor gets the job's token, so
+    its online audits run too, among them the check that a pinned commit belongs to the
+    action's own repository. The `medium` findings are `artipacked`, a checkout that keeps its
+    token, and some workflows push with exactly that token, so each needs its own decision
+    before the floor can drop. actionlint runs the shellcheck the runner image ships on every
+    `run:` script.
+  - gitleaks over every commit reachable from the one under test, with `--redact`, because a
+    public repo's CI log is public. A repo's own `.gitleaks.toml` and `.gitleaksignore` apply.
 - `lockfile-age`: on a pull request only, the lockfile age check below. Otherwise it is
   skipped. It reads npm lockfiles only where the caller sets `npm-lockfiles: true`.
 - `no-test`: on a pull request by a person, in a repository that sets `source-paths`, the
   check on source changes without a test below. Otherwise it is skipped.
+
+Three more, `workflows`, `secrets` and `dependencies`, check nothing and are always skipped.
+Each was a job of its own before its checks moved into `content`, and the rulesets of the
+calling repos still require the names. GitHub counts a skipped job as passed for a required
+check, so `content`, which the rulesets require too, decides. Removing one of the three names
+blocks every pull request in a repo whose ruleset still asks for it.
 
 zizmor is pinned with every hash in `.github/guard-requirements.txt`; Renovate's
 `pip_requirements` manager moves the version and rewrites the hashes with hashin. actionlint
